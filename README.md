@@ -21,6 +21,9 @@ and to download it, as a video file or as an audio-only file.
 
 - User authentication: the application asks for a username and a password,
   and keeps the user signed in for 7 days
+- REST API, beneath the Web application: `POST /api/v1/auth` exchanges
+  a username and a password for a token, `DELETE /api/v1/auth` revokes it
+  (see [Development](docs/DEVELOPMENT.md#rest-api))
 
 
 ## Planned Features
@@ -32,6 +35,7 @@ and to download it, as a video file or as an audio-only file.
   unless marked as "to be retained"
 - Download or delete the retained files
 - Download the whole history and all the files
+- REST API endpoints for all of the above
 
 
 ## Requirements

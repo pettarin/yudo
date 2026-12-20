@@ -6,8 +6,12 @@
 
 import reflex as rx
 
-from yudo import pages
+from yudo import api, pages
 from yudo.app import app
+
+
+def test_app_serves_the_api_beneath_the_web_application():
+    assert app.api_transformer is api.api
 
 
 def test_app_serves_the_index_page():

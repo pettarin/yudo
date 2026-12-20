@@ -76,7 +76,39 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 - A successful login creates a random token: the browser keeps it
   in the `yudo_session` cookie for 7 days, the `sessions` table stores its SHA-256 hash.
 - Every time the page is loaded, the cookie is checked against the `sessions` table.
+- A token of the REST API is a login session too: it is stored in the same table,
+  it lasts 7 days as well, and it is accepted as the `yudo_session` cookie (and vice versa).
 - No user is created automatically, the test user included.
+
+
+## REST API
+
+The REST API is served beneath the Web application, by the same backend, under `/api/v1`.
+In development mode the backend listens on port 8000 (the frontend on port 3000):
+
+```bash
+# Exchange the username and the password for a token
+$ curl -X POST http://localhost:8000/api/v1/auth \
+       -H 'Content-Type: application/json' \
+       -d '{"username": "yudo", "password": "yudo"}'
+{"access_token":"<token>","expires_in":604800,"token_type":"Bearer"}
+
+# Revoke the token
+$ curl -X DELETE http://localhost:8000/api/v1/auth \
+       -H 'Authorization: Bearer <token>'
+```
+
+| Endpoint              | Request                                                  | Response                                               |
+|-----------------------|----------------------------------------------------------|--------------------------------------------------------|
+| `POST /api/v1/auth`   | JSON object with the `username` and `password` strings   | `200`, with `access_token`, `expires_in` (seconds), and `token_type`; `400` if the body is malformed; `401` if the credentials are not valid |
+| `DELETE /api/v1/auth` | `Authorization: Bearer <token>` header                   | `204`, and the token is no longer valid; `401` if the token is missing, unknown, or expired |
+
+- The other endpoints will require the `Authorization: Bearer <token>` header as well.
+- The errors are JSON objects too, e.g. `{"error": "Invalid username or password."}`.
+  A `401` for a missing or invalid token has the `WWW-Authenticate: Bearer` header.
+- All the responses have the `Cache-Control: no-store` header.
+- New endpoints go in `src/yudo/api.py`: the ones that need an authenticated user
+  call `require_user(request)` first, which returns the username or raises the `401` error.
 
 
 ## Running Tests
@@ -170,6 +202,24 @@ server {
 }
 ```
 
+The application does not limit the rate of the login attempts.
+For the REST API, `nginx` can do it, e.g. allowing 10 attempts per minute for each address:
+
+```nginx
+# in the http block
+limit_req_zone $binary_remote_addr zone=yudo_auth:1m rate=10r/m;
+
+# in the server block
+location = /api/v1/auth {
+    limit_req zone=yudo_auth burst=5 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 > [!NOTE]
 > Over HTTPS, the frontend connects to the backend on the default port 443:
 > to serve the application on another HTTPS port, set `REFLEX_API_URL`
@@ -193,6 +243,7 @@ yudo/
 ├── src/
 │   └── yudo/
 │       ├── __init__.py                     # version
+│       ├── api.py                          # the REST API, served under /api/v1
 │       ├── app.py                          # the Reflex application and its routes
 │       ├── auth.py                         # users, passwords, and login sessions
 │       ├── cli.py                          # the yudo-admin command line tool
@@ -202,6 +253,7 @@ yudo/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py                         # shared fixtures (temporary DB, test user)
+│   ├── test_api.py
 │   ├── test_auth.py
 │   ├── test_cli.py
 │   ├── test_db.py
