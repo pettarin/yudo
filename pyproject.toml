@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "yudo"
 version = "0.0.1"
-description = "Web application to download video and audio files with yt-dlp"
+description = "Self-hosted Web application to download video and audio files"
 authors = [
     {name = "Alberto Pettarin", email = "alberto@albertopettarin.it"}
 ]
@@ -20,7 +20,7 @@ requires-python = ">=3.13"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Environment :: Web Environment",
     "Intended Audience :: End Users/Desktop",
     "Operating System :: OS Independent",

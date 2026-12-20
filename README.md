@@ -13,7 +13,7 @@ can download,
 and to download it, as a video file or as an audio-only file.
 
 > [!NOTE]
-> `yudo` is in the planning stage:
+> `yudo` is in the alpha stage:
 > this repository only contains the skeleton of the project.
 
 

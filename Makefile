@@ -33,7 +33,8 @@
 	test-unit \
 	uninstall-this
 
-DOCKER_COMPOSE = docker compose -f docker/docker-compose.yml
+DOCKER_BUILD = docker build
+DOCKER_COMPOSE = docker compose
 
 help:
 	@echo "Available targets:"
@@ -142,13 +143,13 @@ lint:
 
 # docker specific
 docker-build:
-	docker build -f docker/Dockerfile -t yudo .
+	$(DOCKER_BUILD) -f docker/Dockerfile -t yudo .
 
 docker-down:
-	$(DOCKER_COMPOSE) down
+	$(DOCKER_COMPOSE) -f docker/docker-compose.yml down
 
 docker-up:
-	$(DOCKER_COMPOSE) up --detach
+	$(DOCKER_COMPOSE) -f docker/docker-compose.yml up --detach
 
 # micromamba env specific
 micromamba-create:

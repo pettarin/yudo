@@ -1,4 +1,4 @@
-"""yudo - Web application to download video and audio files with yt-dlp.
+"""yudo - Self-hosted Web application to download video and audio files.
 
 :copyright: Copyright (C) 2026 Alberto Pettarin
 :license: GNU General Public License v3.0 (see the LICENSE file for details)
