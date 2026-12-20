@@ -1,0 +1,15 @@
+services:
+  yudo:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: yudo
+    # bound to localhost only: nginx on the host proxies the application
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    volumes:
+      - yudo_data:/data
+
+volumes:
+  yudo_data:
