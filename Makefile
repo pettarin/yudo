@@ -33,7 +33,9 @@
 	test \
 	test-all \
 	test-unit \
-	uninstall-this
+	uninstall-this \
+	upload-production-pypi \
+	upload-test-pypi
 
 DOCKER_COMPOSE = docker compose
 
@@ -193,3 +195,16 @@ micromamba-reinstall-e-this-dev: \
 micromamba-reinstall-e-this-dev-test: \
 	micromamba-reinstall-e-this-dev \
 	test
+
+upload-production-pypi: \
+	reinstall-e-this-dev-test \
+	clean \
+	build-all
+	python3 -m twine upload --repository pypi dist/*
+
+upload-test-pypi: \
+	reinstall-e-this-dev-test \
+	clean \
+	build-all
+	python3 -m twine upload --repository testpypi dist/*
+
