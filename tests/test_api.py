@@ -9,17 +9,41 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
-from tests.conftest import TEST_PASSWORD, TEST_USERNAME
-from yudo import api, auth, db
+from tests.conftest import TEST_PASSWORD, TEST_URL, TEST_USERNAME
+from yudo import api, auth, db, downloads, ytdlp
 
 AUTH_URL = api.API_PREFIX + api.AUTH_PATH
+DOWNLOADS_URL = api.API_PREFIX + api.DOWNLOADS_PATH
+DOWNLOAD_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO, "format_id": "18"}
+FORMATS_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
+FORMATS_URL = api.API_PREFIX + api.FORMATS_PATH
 NO_STORE = "no-store"
+OTHER_USERNAME = "other"
 
 
 @pytest.fixture
 def client() -> TestClient:
     """Create a client of the API, without the Web application behind it."""
     return TestClient(api.api)
+
+
+@pytest.fixture
+def headers(user) -> dict[str, str]:
+    """Create the headers that authenticate a request of the test user."""
+    return _bearer(auth.create_session(user))
+
+
+@pytest.fixture
+def other_user() -> str:
+    """Create a second user, and return its username."""
+    auth.create_user(OTHER_USERNAME, "secret")
+    return OTHER_USERNAME
+
+
+@pytest.fixture
+def start(mocker):
+    """Prevent the downloads from running, and return the mock that starts them."""
+    return mocker.patch.object(downloads, "start")
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -68,6 +92,91 @@ def test_api_reports_an_unexpected_error_without_its_details(mocker, user):
     assert response.status_code == 500
     assert response.json() == {"error": api.INTERNAL_ERROR}
     assert response.headers["Cache-Control"] == NO_STORE
+
+
+def test_create_download_accepts_the_file_name_and_the_retention(client, headers, user, start):
+    body = DOWNLOAD_BODY | {"file_name": " zoo ", "retain": True}
+    response = client.post(DOWNLOADS_URL, headers=headers, json=body)
+    assert response.status_code == 202
+    assert response.json()["file_name"] == "zoo"
+    assert response.json()["retain"] is True
+    (download,) = downloads.list_for_user(user)
+    assert download.file_name == "zoo"
+    assert download.retain is True
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"not JSON",
+        b"[]",
+        b"{}",
+        b'{"url": "https://example.com/v", "kind": "video"}',
+        b'{"url": "https://example.com/v", "format_id": "18"}',
+        b'{"kind": "video", "format_id": "18"}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": 18}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "file_name": 1}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "retain": "yes"}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "retain": 1}',
+    ],
+)
+def test_create_download_rejects_a_malformed_body(client, headers, user, start, content):
+    response = client.post(DOWNLOADS_URL, headers=headers, content=content)
+    assert response.status_code == 400
+    assert response.json() == {"error": api.INVALID_DOWNLOAD_ERROR}
+    assert downloads.list_for_user(user) == []
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("url", "file:///etc/passwd", "URL"),
+        ("kind", "both", "kind"),
+        ("format_id", "best/worst", "format"),
+        ("file_name", "a" * 151, "file name"),
+    ],
+)
+def test_create_download_rejects_invalid_values(
+    client, headers, user, start, field, value, message
+):
+    response = client.post(DOWNLOADS_URL, headers=headers, json=DOWNLOAD_BODY | {field: value})
+    assert response.status_code == 400
+    assert message in response.json()["error"]
+    assert downloads.list_for_user(user) == []
+    start.assert_not_called()
+
+
+def test_create_download_requires_a_token(client, user, start):
+    response = client.post(DOWNLOADS_URL, json=DOWNLOAD_BODY)
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert downloads.list_for_user(user) == []
+    start.assert_not_called()
+
+
+def test_create_download_starts_the_download(client, headers, user, start):
+    response = client.post(DOWNLOADS_URL, headers=headers, json=DOWNLOAD_BODY)
+    assert response.status_code == 202
+    assert response.headers["Cache-Control"] == NO_STORE
+    (download,) = downloads.list_for_user(user)
+    assert response.headers["Location"] == f"{DOWNLOADS_URL}/{download.id}"
+    assert response.json() == {
+        "completed_at": None,
+        "created_at": download.created_at,
+        "error": "",
+        "expires_at": None,
+        "file_name": "",
+        "format_id": "18",
+        "id": download.id,
+        "kind": ytdlp.KIND_VIDEO,
+        "retain": False,
+        "status": downloads.STATUS_QUEUED,
+        "title": "",
+        "url": TEST_URL,
+    }
+    start.assert_called_once_with(download.id)
 
 
 def test_create_token_accepts_valid_credentials(client, user):
@@ -186,6 +295,153 @@ def test_delete_token_revokes_the_token(client, user):
     assert response.headers["Cache-Control"] == NO_STORE
     assert auth.get_session_username(token) is None
     assert client.delete(AUTH_URL, headers=_bearer(token)).status_code == 401
+
+
+def test_get_download_does_not_return_a_missing_download(client, headers):
+    response = client.get(f"{DOWNLOADS_URL}/42", headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+def test_get_download_does_not_return_the_download_of_another_user(client, headers, other_user):
+    download = downloads.create(other_user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    response = client.get(f"{DOWNLOADS_URL}/{download.id}", headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+
+
+@pytest.mark.parametrize("download_id", ["abc", "1.5", "-1", "1/file"])
+def test_get_download_rejects_an_invalid_identifier(client, headers, user, download_id):
+    downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    response = client.get(f"{DOWNLOADS_URL}/{download_id}", headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": "Not Found"}
+
+
+def test_get_download_requires_a_token(client, user):
+    download = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    response = client.get(f"{DOWNLOADS_URL}/{download.id}")
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_get_download_returns_the_status_of_the_download(client, headers, user, mocker):
+    path = downloads.get_download_dir(1) / "zoo.mp4"
+    mocker.patch.object(
+        ytdlp, "download", return_value=ytdlp.Downloaded(path=path, title="Me at the zoo")
+    )
+    download = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18", file_name="zoo")
+    downloads.run(download.id)
+    response = client.get(f"{DOWNLOADS_URL}/{download.id}", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == NO_STORE
+    body = response.json()
+    assert "username" not in body
+    assert body["status"] == downloads.STATUS_COMPLETED
+    assert body["file_name"] == "zoo.mp4"
+    assert body["title"] == "Me at the zoo"
+    assert body["expires_at"] == body["completed_at"] + downloads.RETENTION_SECONDS
+
+
+def test_list_downloads_lists_the_downloads_of_the_user(client, headers, user, other_user):
+    first = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    downloads.create(other_user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    last = downloads.create(user, TEST_URL, ytdlp.KIND_AUDIO, "140")
+    response = client.get(DOWNLOADS_URL, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == NO_STORE
+    assert [download["id"] for download in response.json()["downloads"]] == [last.id, first.id]
+    assert all("username" not in download for download in response.json()["downloads"])
+
+
+def test_list_downloads_requires_a_token(client, user):
+    response = client.get(DOWNLOADS_URL)
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+
+
+def test_list_downloads_without_downloads(client, headers):
+    response = client.get(DOWNLOADS_URL, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"downloads": []}
+
+
+def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):
+    response = client.post(
+        FORMATS_URL, headers=headers, json={"url": TEST_URL, "kind": ytdlp.KIND_AUDIO}
+    )
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == NO_STORE
+    body = response.json()
+    assert set(body) == {"duration_seconds", "formats", "kind", "title", "url"}
+    assert body["duration_seconds"] == 19
+    assert body["kind"] == ytdlp.KIND_AUDIO
+    assert body["title"] == "Me at the zoo"
+    assert body["url"] == TEST_URL
+    assert [fmt["id"] for fmt in body["formats"]] == ["140", "249", "139", "233"]
+    assert body["formats"][0] == {
+        "audio_codec": "mp4a",
+        "bitrate_kbps": 130,
+        "ext": "m4a",
+        "fps": None,
+        "has_audio": True,
+        "id": "140",
+        "label": "130 kbps · 44.1 kHz · m4a · mp4a · 3.1 MB · medium",
+        "note": "medium",
+        "resolution": "",
+        "sample_rate_hz": 44100,
+        "size_bytes": 3092880,
+        "video_codec": "",
+    }
+    assert fake_ytdlp.calls == [(TEST_URL, False)]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"not JSON",
+        b"[]",
+        b"{}",
+        b'{"url": "https://example.com/v"}',
+        b'{"kind": "video"}',
+        b'{"url": 1, "kind": "video"}',
+        b'{"url": "https://example.com/v", "kind": null}',
+    ],
+)
+def test_list_formats_rejects_a_malformed_body(client, headers, fake_ytdlp, content):
+    response = client.post(FORMATS_URL, headers=headers, content=content)
+    assert response.status_code == 400
+    assert response.json() == {"error": api.INVALID_FORMATS_ERROR}
+    assert fake_ytdlp.calls == []
+
+
+def test_list_formats_rejects_a_url_that_cannot_be_analyzed(client, headers, mocker):
+    mocker.patch.object(ytdlp, "analyze", side_effect=ytdlp.YtdlpError("Unsupported URL"))
+    response = client.post(FORMATS_URL, headers=headers, json=FORMATS_BODY)
+    assert response.status_code == 422
+    assert response.json() == {"error": "Unsupported URL"}
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [("url", "file:///etc/passwd", "URL"), ("kind", "both", "kind")],
+)
+def test_list_formats_rejects_invalid_values(client, headers, fake_ytdlp, field, value, message):
+    response = client.post(FORMATS_URL, headers=headers, json=FORMATS_BODY | {field: value})
+    assert response.status_code == 400
+    assert message in response.json()["error"]
+    assert fake_ytdlp.calls == []
+
+
+def test_list_formats_requires_a_token(client, user, fake_ytdlp):
+    response = client.post(FORMATS_URL, json=FORMATS_BODY)
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert fake_ytdlp.calls == []
 
 
 @pytest.mark.parametrize("scheme", ["Bearer", "bearer", "BEARER"])

@@ -1,0 +1,366 @@
+"""Downloads of yudo: their records, their execution in background, and their deletion.
+
+:copyright: Copyright (C) 2026 Alberto Pettarin
+:license: GNU General Public License v3.0 (see the LICENSE file for details)
+"""
+
+import asyncio
+import logging
+import os
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from yudo import auth, db, ytdlp
+
+CLEANUP_INTERVAL_SECONDS = 60
+DOWNLOADS_DIR_DEFAULT = "downloads"
+DOWNLOADS_DIR_ENV_VAR = "YUDO_DOWNLOADS_DIR"
+INTERRUPTED_ERROR = "The download was interrupted by a restart of the application."
+MAX_CONCURRENT_DOWNLOADS = 2
+RETENTION_SECONDS = 60 * 60
+SELECT_DOWNLOADS = (
+    "SELECT downloads.completed_at, downloads.created_at, downloads.error, downloads.expires_at, "
+    "downloads.file_name, downloads.format_id, downloads.id, downloads.kind, downloads.retain, "
+    "downloads.status, downloads.title, downloads.url, users.username "
+    "FROM downloads JOIN users ON users.id = downloads.user_id "
+)
+STATUS_COMPLETED = "completed"
+STATUS_DOWNLOADING = "downloading"
+STATUS_EXPIRED = "expired"
+STATUS_FAILED = "failed"
+STATUS_QUEUED = "queued"
+UNEXPECTED_ERROR = "The download failed for an unexpected error."
+
+logger = logging.getLogger(__name__)
+
+# the downloads beyond the maximum wait, queued, for one of these slots
+_slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+@dataclass(frozen=True)
+class Download:
+    """A download requested by a user.
+
+    Attributes:
+        completed_at: When the download completed or failed, in seconds since the epoch.
+        created_at: When the download was requested, in seconds since the epoch.
+        error: Why the download failed, or an empty string.
+        expires_at: When the file is deleted, in seconds since the epoch,
+            or None if it is retained or the download did not complete.
+        file_name: The name of the downloaded file. Until the download completes,
+            the name chosen by the user, or an empty string.
+        format_id: The identifier of the format.
+        id: The identifier of the download.
+        kind: The kind of the format: ``audio`` (audio only) or ``video``.
+        retain: Whether the file is retained, instead of being deleted after 1 hour.
+        status: ``queued``, ``downloading``, ``completed``, ``failed``,
+            or ``expired`` if the file was deleted.
+        title: The title of the video, if known.
+        url: The URL of the video.
+        username: The user who requested the download.
+    """
+
+    completed_at: int | None
+    created_at: int
+    error: str
+    expires_at: int | None
+    file_name: str
+    format_id: str
+    id: int
+    kind: str
+    retain: bool
+    status: str
+    title: str
+    url: str
+    username: str
+
+
+def _from_row(row: tuple[Any, ...]) -> Download:
+    """Build a download from a row of the DB.
+
+    Args:
+        row: A row selected by ``SELECT_DOWNLOADS``.
+
+    Returns:
+        The download.
+    """
+    return Download(
+        completed_at=row[0],
+        created_at=row[1],
+        error=row[2],
+        expires_at=row[3],
+        file_name=row[4],
+        format_id=row[5],
+        id=row[6],
+        kind=row[7],
+        retain=bool(row[8]),
+        status=row[9],
+        title=row[10],
+        url=row[11],
+        username=row[12],
+    )
+
+
+def _remove_files(download_id: int) -> None:
+    """Delete the files of a download, if any.
+
+    Args:
+        download_id: The identifier of the download.
+    """
+    shutil.rmtree(get_download_dir(download_id), ignore_errors=True)
+
+
+def _run_in_slot(download_id: int) -> None:
+    """Run a download, as soon as fewer than the maximum are running.
+
+    Args:
+        download_id: The identifier of the download.
+    """
+    with _slots:
+        run(download_id)
+
+
+def create(
+    username: str,
+    url: str,
+    kind: str,
+    format_id: str,
+    *,
+    file_name: str = "",
+    retain: bool = False,
+    title: str = "",
+) -> Download:
+    """Record a download requested by a user, without starting it.
+
+    Args:
+        username: The user.
+        url: The URL of the video.
+        kind: The kind of the format: ``audio`` (audio only) or ``video``.
+        format_id: The identifier of the format.
+        file_name: The name of the file, without the extension,
+            or an empty string to name it after the title of the video.
+        retain: Whether to retain the file, instead of deleting it after 1 hour.
+        title: The title of the video, if known.
+
+    Returns:
+        The download, queued.
+
+    Raises:
+        UnknownUserError: If the user does not exist.
+        ValueError: If the URL, the kind, the identifier of the format,
+            or the name of the file is not valid.
+    """
+    values = (
+        ytdlp.validate_url(url),
+        ytdlp.validate_kind(kind),
+        ytdlp.validate_format_id(format_id),
+        title,
+        ytdlp.validate_file_name(file_name),
+        int(retain),
+        STATUS_QUEUED,
+        int(time.time()),
+    )
+    with db.connect() as connection:
+        user = connection.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if user is None:
+            msg = f"Unknown user: {username!r}"
+            raise auth.UnknownUserError(msg)
+        row = connection.execute(
+            "INSERT INTO downloads (user_id, url, kind, format_id, title, file_name, retain, "
+            "status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?) RETURNING id",
+            (user[0], *values),
+        ).fetchone()
+        return _from_row(
+            connection.execute(SELECT_DOWNLOADS + "WHERE downloads.id = ?", (row[0],)).fetchone()
+        )
+
+
+def delete_expired(now: int | None = None) -> int:
+    """Delete the files of the completed downloads whose time to live is over.
+
+    The downloads are kept, marked as expired.
+
+    Args:
+        now: The current time, in seconds since the epoch, or None to read the clock.
+
+    Returns:
+        The number of downloads whose files were deleted.
+    """
+    with db.connect() as connection:
+        rows = connection.execute(
+            "UPDATE downloads SET status = ? WHERE status = ? AND expires_at <= ? RETURNING id",
+            (STATUS_EXPIRED, STATUS_COMPLETED, int(time.time()) if now is None else now),
+        ).fetchall()
+    for row in rows:
+        _remove_files(row[0])
+    return len(rows)
+
+
+def fail_interrupted() -> int:
+    """Mark as failed the downloads that a previous run of the application did not finish.
+
+    To be called when the application starts, before any download does.
+
+    Returns:
+        The number of downloads marked as failed.
+    """
+    with db.connect() as connection:
+        rows = connection.execute(
+            "UPDATE downloads SET status = ?, error = ?, completed_at = ? "
+            "WHERE status IN (?, ?) RETURNING id",
+            (STATUS_FAILED, INTERRUPTED_ERROR, int(time.time()), STATUS_DOWNLOADING, STATUS_QUEUED),
+        ).fetchall()
+    for row in rows:
+        _remove_files(row[0])
+    return len(rows)
+
+
+def get(username: str, download_id: int) -> Download | None:
+    """Get a download of a user.
+
+    Args:
+        username: The user.
+        download_id: The identifier of the download.
+
+    Returns:
+        The download, or None if it does not exist or it is the one of another user.
+    """
+    with db.connect() as connection:
+        row = connection.execute(
+            SELECT_DOWNLOADS + "WHERE downloads.id = ? AND users.username = ?",
+            (download_id, username),
+        ).fetchone()
+    return None if row is None else _from_row(row)
+
+
+def get_download_dir(download_id: int) -> Path:
+    """Get the directory of the files of a download.
+
+    Args:
+        download_id: The identifier of the download.
+
+    Returns:
+        A directory that no other download uses, which may not exist.
+    """
+    return get_downloads_dir() / str(download_id)
+
+
+def get_downloads_dir() -> Path:
+    """Get the directory of the downloaded files.
+
+    Returns:
+        The value of the YUDO_DOWNLOADS_DIR environment variable if set,
+        otherwise ``downloads`` in the current working directory.
+    """
+    return Path(os.environ.get(DOWNLOADS_DIR_ENV_VAR) or DOWNLOADS_DIR_DEFAULT)
+
+
+def list_for_user(username: str) -> list[Download]:
+    """List the downloads of a user.
+
+    Args:
+        username: The user.
+
+    Returns:
+        The downloads, the most recent first.
+    """
+    with db.connect() as connection:
+        rows = connection.execute(
+            SELECT_DOWNLOADS + "WHERE users.username = ? ORDER BY downloads.id DESC",
+            (username,),
+        ).fetchall()
+    return [_from_row(row) for row in rows]
+
+
+def run(download_id: int) -> None:
+    """Run a queued download, and record its outcome.
+
+    The download does nothing if it is not queued, e.g. because it already ran.
+
+    Args:
+        download_id: The identifier of the download.
+    """
+    with db.connect() as connection:
+        row = connection.execute(
+            "UPDATE downloads SET status = ? WHERE id = ? AND status = ? "
+            "RETURNING url, kind, format_id, file_name, retain",
+            (STATUS_DOWNLOADING, download_id, STATUS_QUEUED),
+        ).fetchone()
+    if row is None:
+        return
+    url, kind, format_id, file_name, retain = row
+    try:
+        downloaded = ytdlp.download(url, kind, format_id, get_download_dir(download_id), file_name)
+    except Exception as err:
+        if isinstance(err, ytdlp.YtdlpError):
+            error = str(err)
+        else:
+            logger.exception("Download %d failed", download_id)
+            error = UNEXPECTED_ERROR
+        _remove_files(download_id)
+        with db.connect() as connection:
+            connection.execute(
+                "UPDATE downloads SET status = ?, error = ?, completed_at = ? WHERE id = ?",
+                (STATUS_FAILED, error, int(time.time()), download_id),
+            )
+        return
+    now = int(time.time())
+    with db.connect() as connection:
+        updated = connection.execute(
+            "UPDATE downloads SET status = ?, file_name = ?, completed_at = ?, expires_at = ?, "
+            "title = CASE WHEN ? != '' THEN ? ELSE title END WHERE id = ?",
+            (
+                STATUS_COMPLETED,
+                downloaded.path.name,
+                now,
+                None if retain else now + RETENTION_SECONDS,
+                downloaded.title,
+                downloaded.title,
+                download_id,
+            ),
+        ).rowcount
+    if not updated:
+        # the user was deleted meanwhile, and the download with it
+        _remove_files(download_id)
+
+
+async def run_housekeeping() -> None:
+    """Keep the downloads tidy, for as long as the application runs.
+
+    Mark as failed the downloads interrupted by the previous stop of the application,
+    then delete the expired files, every minute.
+    """
+    await asyncio.to_thread(fail_interrupted)
+    while True:
+        try:
+            await asyncio.to_thread(delete_expired)
+        except Exception:
+            logger.exception("Cannot delete the expired downloads")
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+
+
+def start(download_id: int) -> threading.Thread:
+    """Start a queued download in background.
+
+    At most ``MAX_CONCURRENT_DOWNLOADS`` downloads run at the same time:
+    the others stay queued until one of them ends.
+
+    Args:
+        download_id: The identifier of the download.
+
+    Returns:
+        The thread that runs the download. It does not prevent the application
+        from stopping: a download interrupted so is marked as failed at the next start.
+    """
+    thread = threading.Thread(
+        target=_run_in_slot,
+        args=(download_id,),
+        daemon=True,
+        name=f"yudo-download-{download_id}",
+    )
+    thread.start()
+    return thread

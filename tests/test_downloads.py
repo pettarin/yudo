@@ -1,0 +1,379 @@
+"""Tests for the downloads: records, execution in background, and deletion.
+
+:copyright: Copyright (C) 2026 Alberto Pettarin
+:license: GNU General Public License v3.0 (see the LICENSE file for details)
+"""
+
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import TEST_URL
+from yudo import auth, db, downloads, ytdlp
+
+OTHER_USERNAME = "other"
+
+
+@pytest.fixture
+def other_user() -> str:
+    """Create a second user, and return its username."""
+    auth.create_user(OTHER_USERNAME, "secret")
+    return OTHER_USERNAME
+
+
+def _count_downloads() -> int:
+    with db.connect() as connection:
+        return int(connection.execute("SELECT COUNT(*) FROM downloads").fetchone()[0])
+
+
+def _create(username: str, **kwargs) -> downloads.Download:
+    return downloads.create(username, TEST_URL, ytdlp.KIND_VIDEO, "18", **kwargs)
+
+
+def _fake_download(title: str = "Me at the zoo", ext: str = "mp4"):
+    def download(url, kind, format_id, directory, file_name=""):
+        directory.mkdir(parents=True)
+        path = directory / f"{file_name or title}.{ext}"
+        path.write_bytes(b"media")
+        return ytdlp.Downloaded(path=path, title=title)
+
+    return download
+
+
+def _set(download_id: int, **values) -> None:
+    assignments = ", ".join(f"{column} = ?" for column in values)
+    with db.connect() as connection:
+        connection.execute(
+            f"UPDATE downloads SET {assignments} WHERE id = ?", (*values.values(), download_id)
+        )
+
+
+def _write_file(download_id: int) -> Path:
+    directory = downloads.get_download_dir(download_id)
+    directory.mkdir(parents=True)
+    path = directory / "file.mp4"
+    path.write_bytes(b"media")
+    return path
+
+
+def test_create_does_not_retain_the_file_by_default(user):
+    download = _create(user)
+    assert download.file_name == ""
+    assert download.retain is False
+    assert download.title == ""
+
+
+def test_create_queues_the_download(user):
+    before = int(time.time())
+    download = downloads.create(
+        user, f" {TEST_URL} ", ytdlp.KIND_AUDIO, "140", file_name=" song ", retain=True, title="T"
+    )
+    assert download == downloads.Download(
+        completed_at=None,
+        created_at=download.created_at,
+        error="",
+        expires_at=None,
+        file_name="song",
+        format_id="140",
+        id=1,
+        kind=ytdlp.KIND_AUDIO,
+        retain=True,
+        status=downloads.STATUS_QUEUED,
+        title="T",
+        url=TEST_URL,
+        username=user,
+    )
+    assert before <= download.created_at <= int(time.time())
+    assert downloads.get(user, download.id) == download
+
+
+def test_create_rejects_an_unknown_user():
+    with pytest.raises(auth.UnknownUserError):
+        _create("nobody")
+    assert _count_downloads() == 0
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"url": "file:///etc/passwd"},
+        {"kind": "both"},
+        {"format_id": "best/worst"},
+        {"file_name": "a" * 151},
+    ],
+)
+def test_create_rejects_invalid_values(user, arguments):
+    values = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO, "format_id": "18", "file_name": ""}
+    values.update(arguments)
+    with pytest.raises(ValueError, match="must|not valid"):
+        downloads.create(
+            user, values["url"], values["kind"], values["format_id"], file_name=values["file_name"]
+        )
+    assert _count_downloads() == 0
+
+
+def test_delete_expired_deletes_the_files_and_keeps_the_download(user):
+    download = _create(user)
+    path = _write_file(download.id)
+    _set(download.id, status=downloads.STATUS_COMPLETED, expires_at=1000)
+    assert downloads.delete_expired(now=1000) == 1
+    assert not path.parent.exists()
+    assert downloads.get(user, download.id).status == downloads.STATUS_EXPIRED
+    assert downloads.delete_expired(now=1000) == 0
+
+
+def test_delete_expired_keeps_the_files_that_are_not_expired_yet(user):
+    download = _create(user)
+    path = _write_file(download.id)
+    _set(download.id, status=downloads.STATUS_COMPLETED, expires_at=1000)
+    assert downloads.delete_expired(now=999) == 0
+    assert path.is_file()
+    assert downloads.get(user, download.id).status == downloads.STATUS_COMPLETED
+
+
+def test_delete_expired_keeps_the_retained_files(user):
+    download = _create(user, retain=True)
+    path = _write_file(download.id)
+    _set(download.id, status=downloads.STATUS_COMPLETED)
+    assert downloads.delete_expired() == 0
+    assert path.is_file()
+    assert downloads.get(user, download.id).status == downloads.STATUS_COMPLETED
+
+
+def test_delete_expired_reads_the_clock_by_default(user):
+    expired = _create(user)
+    fresh = _create(user)
+    _set(expired.id, status=downloads.STATUS_COMPLETED, expires_at=int(time.time()) - 1)
+    _set(fresh.id, status=downloads.STATUS_COMPLETED, expires_at=int(time.time()) + 60)
+    assert downloads.delete_expired() == 1
+    assert downloads.get(user, expired.id).status == downloads.STATUS_EXPIRED
+    assert downloads.get(user, fresh.id).status == downloads.STATUS_COMPLETED
+
+
+def test_delete_expired_tolerates_missing_files(user):
+    download = _create(user)
+    _set(download.id, status=downloads.STATUS_COMPLETED, expires_at=1000)
+    assert downloads.delete_expired(now=2000) == 1
+
+
+def test_fail_interrupted_fails_the_downloads_that_did_not_end(user):
+    queued = _create(user)
+    downloading = _create(user)
+    completed = _create(user)
+    partial = _write_file(downloading.id)
+    kept = _write_file(completed.id)
+    _set(downloading.id, status=downloads.STATUS_DOWNLOADING)
+    _set(completed.id, status=downloads.STATUS_COMPLETED)
+    assert downloads.fail_interrupted() == 2
+    for download in (queued, downloading):
+        failed = downloads.get(user, download.id)
+        assert failed.status == downloads.STATUS_FAILED
+        assert failed.error == downloads.INTERRUPTED_ERROR
+        assert failed.completed_at is not None
+    assert not partial.parent.exists()
+    assert kept.is_file()
+    assert downloads.get(user, completed.id).status == downloads.STATUS_COMPLETED
+    assert downloads.fail_interrupted() == 0
+
+
+def test_get_does_not_return_a_missing_download(user):
+    assert downloads.get(user, 42) is None
+
+
+def test_get_does_not_return_the_download_of_another_user(user, other_user):
+    download = _create(user)
+    assert downloads.get(other_user, download.id) is None
+
+
+def test_get_download_dir_is_unique_to_the_download(downloads_dir):
+    assert downloads.get_download_dir(7) == downloads_dir / "7"
+
+
+def test_get_downloads_dir_defaults_to_the_current_directory(monkeypatch):
+    monkeypatch.delenv(downloads.DOWNLOADS_DIR_ENV_VAR)
+    assert downloads.get_downloads_dir() == Path(downloads.DOWNLOADS_DIR_DEFAULT)
+
+
+def test_get_downloads_dir_ignores_an_empty_environment_variable(monkeypatch):
+    monkeypatch.setenv(downloads.DOWNLOADS_DIR_ENV_VAR, "")
+    assert downloads.get_downloads_dir() == Path(downloads.DOWNLOADS_DIR_DEFAULT)
+
+
+def test_get_downloads_dir_reads_the_environment_variable(downloads_dir):
+    assert downloads.get_downloads_dir() == downloads_dir
+
+
+def test_list_for_user_lists_the_downloads_of_the_user_from_the_most_recent(user, other_user):
+    first = _create(user)
+    _create(other_user)
+    last = _create(user)
+    assert downloads.list_for_user(user) == [last, first]
+    assert downloads.list_for_user("nobody") == []
+
+
+def test_run_completes_the_download(user, mocker):
+    download_file = mocker.patch.object(ytdlp, "download", side_effect=_fake_download())
+    download = _create(user, file_name="zoo")
+    before = int(time.time())
+    downloads.run(download.id)
+    directory = downloads.get_download_dir(download.id)
+    download_file.assert_called_once_with(TEST_URL, ytdlp.KIND_VIDEO, "18", directory, "zoo")
+    completed = downloads.get(user, download.id)
+    assert completed.status == downloads.STATUS_COMPLETED
+    assert completed.error == ""
+    assert completed.file_name == "zoo.mp4"
+    assert completed.title == "Me at the zoo"
+    assert before <= completed.completed_at <= int(time.time())
+    assert completed.expires_at == completed.completed_at + downloads.RETENTION_SECONDS
+    assert (directory / "zoo.mp4").read_bytes() == b"media"
+
+
+def test_run_deletes_the_files_of_a_download_deleted_meanwhile(user, mocker):
+    download = _create(user)
+
+    def delete_user_then_download(*args):
+        with db.connect() as connection:
+            connection.execute("DELETE FROM users")
+        return _fake_download()(*args)
+
+    mocker.patch.object(ytdlp, "download", side_effect=delete_user_then_download)
+    downloads.run(download.id)
+    assert _count_downloads() == 0
+    assert not downloads.get_download_dir(download.id).exists()
+
+
+def test_run_does_not_expire_a_retained_file(user, mocker):
+    mocker.patch.object(ytdlp, "download", side_effect=_fake_download())
+    download = _create(user, retain=True)
+    downloads.run(download.id)
+    completed = downloads.get(user, download.id)
+    assert completed.status == downloads.STATUS_COMPLETED
+    assert completed.expires_at is None
+    assert downloads.delete_expired(now=completed.completed_at + 10**9) == 0
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        downloads.STATUS_COMPLETED,
+        downloads.STATUS_DOWNLOADING,
+        downloads.STATUS_EXPIRED,
+        downloads.STATUS_FAILED,
+    ],
+)
+def test_run_does_nothing_if_the_download_is_not_queued(user, mocker, status):
+    download_file = mocker.patch.object(ytdlp, "download")
+    download = _create(user)
+    _set(download.id, status=status)
+    downloads.run(download.id)
+    downloads.run(42)
+    download_file.assert_not_called()
+    assert downloads.get(user, download.id).status == status
+
+
+async def test_run_housekeeping_deletes_the_expired_files_regularly(user, mocker):
+    sleep = mocker.patch.object(asyncio, "sleep", side_effect=[None, None, asyncio.CancelledError])
+    delete_expired = mocker.patch.object(downloads, "delete_expired", return_value=0)
+    with pytest.raises(asyncio.CancelledError):
+        await downloads.run_housekeeping()
+    assert delete_expired.call_count == 3
+    sleep.assert_called_with(downloads.CLEANUP_INTERVAL_SECONDS)
+
+
+async def test_run_housekeeping_fails_the_interrupted_downloads_once(user, mocker):
+    download = _create(user)
+    mocker.patch.object(asyncio, "sleep", side_effect=[None, asyncio.CancelledError])
+    fail_interrupted = mocker.spy(downloads, "fail_interrupted")
+    with pytest.raises(asyncio.CancelledError):
+        await downloads.run_housekeeping()
+    fail_interrupted.assert_called_once_with()
+    assert downloads.get(user, download.id).status == downloads.STATUS_FAILED
+
+
+async def test_run_housekeeping_survives_an_error(mocker, caplog):
+    mocker.patch.object(asyncio, "sleep", side_effect=[None, asyncio.CancelledError])
+    delete_expired = mocker.patch.object(
+        downloads, "delete_expired", side_effect=[RuntimeError("disk on fire"), 0]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await downloads.run_housekeeping()
+    assert delete_expired.call_count == 2
+    assert "disk on fire" in caplog.text
+
+
+def test_run_keeps_the_known_title_if_yt_dlp_finds_none(user, mocker):
+    mocker.patch.object(ytdlp, "download", side_effect=_fake_download(title=""))
+    download = _create(user, file_name="zoo", title="Known title")
+    downloads.run(download.id)
+    assert downloads.get(user, download.id).title == "Known title"
+
+
+def test_run_marks_the_download_while_it_runs(user, mocker):
+    download = _create(user)
+    statuses = []
+
+    def record_status(*args):
+        statuses.append(downloads.get(user, download.id).status)
+        return _fake_download()(*args)
+
+    mocker.patch.object(ytdlp, "download", side_effect=record_status)
+    downloads.run(download.id)
+    assert statuses == [downloads.STATUS_DOWNLOADING]
+
+
+def test_run_records_an_unexpected_error_without_its_details(user, mocker, caplog):
+    mocker.patch.object(ytdlp, "download", side_effect=RuntimeError("secret detail"))
+    download = _create(user)
+    downloads.run(download.id)
+    failed = downloads.get(user, download.id)
+    assert failed.status == downloads.STATUS_FAILED
+    assert failed.error == downloads.UNEXPECTED_ERROR
+    assert "secret detail" in caplog.text
+
+
+def test_run_records_the_error_of_yt_dlp(user, mocker):
+    def fail(url, kind, format_id, directory, file_name=""):
+        directory.mkdir(parents=True)
+        (directory / "video.mp4.part").write_bytes(b"partial")
+        raise ytdlp.YtdlpError("Requested format is not available")
+
+    mocker.patch.object(ytdlp, "download", side_effect=fail)
+    download = _create(user)
+    downloads.run(download.id)
+    failed = downloads.get(user, download.id)
+    assert failed.status == downloads.STATUS_FAILED
+    assert failed.error == "Requested format is not available"
+    assert failed.completed_at is not None
+    assert failed.expires_at is None
+    assert not downloads.get_download_dir(download.id).exists()
+
+
+def test_start_queues_the_downloads_beyond_the_maximum(user, mocker):
+    mocker.patch.object(ytdlp, "download", side_effect=_fake_download())
+    download = _create(user)
+    for _ in range(downloads.MAX_CONCURRENT_DOWNLOADS):
+        downloads._slots.acquire()
+    try:
+        thread = downloads.start(download.id)
+        thread.join(timeout=0.2)
+        assert thread.is_alive()
+        assert downloads.get(user, download.id).status == downloads.STATUS_QUEUED
+    finally:
+        for _ in range(downloads.MAX_CONCURRENT_DOWNLOADS):
+            downloads._slots.release()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert downloads.get(user, download.id).status == downloads.STATUS_COMPLETED
+
+
+def test_start_runs_the_download_in_background(user, mocker):
+    mocker.patch.object(ytdlp, "download", side_effect=_fake_download())
+    download = _create(user)
+    thread = downloads.start(download.id)
+    assert thread.daemon
+    assert thread.name == f"yudo-download-{download.id}"
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert downloads.get(user, download.id).status == downloads.STATUS_COMPLETED

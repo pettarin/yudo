@@ -14,25 +14,29 @@ and to download it, as a video file or as an audio-only file.
 
 > [!NOTE]
 > `yudo` is in the alpha stage:
-> only the user authentication is implemented so far.
+> the files can be downloaded to the server, but not yet fetched from it.
 
 
 ## Features
 
 - User authentication: the application asks for a username and a password,
   and keeps the user signed in for 7 days
-- REST API, beneath the Web application: `POST /api/v1/auth` exchanges
-  a username and a password for a token, `DELETE /api/v1/auth` revokes it
+- Analysis of a URL supported by `yt-dlp`: the available video formats,
+  or audio-only formats, are listed from the best quality to the worst
+- Download of the URL in the chosen format, in background,
+  with an optional name for the output file;
+  a video format without audio gets the best audio track added
+- Automatic deletion of the downloaded files after about 1 hour,
+  unless marked as "to be retained"
+- REST API, beneath the Web application, to get a token, list the formats of a URL,
+  start a download, and check its status
   (see [Development](docs/DEVELOPMENT.md#rest-api))
 
 
 ## Planned Features
 
-- Download a video from an URL supported by `yt-dlp`,
-  choosing the quality and the output file name
-- Download the audio only, e.g. in AAC/MP4, MP3, or OGG format
-- Download history, with files deleted after about 1 hour
-  unless marked as "to be retained"
+- Conversion of the audio, e.g. to AAC/MP4, MP3, or OGG format
+- Download history, with the status of each download
 - Download or delete the retained files
 - Download the whole history and all the files
 - REST API endpoints for all of the above
@@ -42,6 +46,8 @@ and to download it, as a video file or as an audio-only file.
 
 - Python 3.13 or later
 - Docker with `docker compose`, to run the packaged application
+- `ffmpeg` and a JavaScript runtime (`deno` or `node`), used by `yt-dlp`:
+  the Docker image includes them, see [Development](docs/DEVELOPMENT.md) to run without Docker
 - `nginx`, to proxy the application
 
 

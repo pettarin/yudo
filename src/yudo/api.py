@@ -5,6 +5,8 @@
 """
 
 import asyncio
+import dataclasses
+from typing import Any
 
 from starlette.applications import Starlette
 from starlette.endpoints import HTTPEndpoint
@@ -13,16 +15,25 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
-from yudo import auth
+from yudo import auth, downloads, ytdlp
 
 API_PREFIX = "/api/v1"
 AUTH_PATH = "/auth"
 BEARER_SCHEME = "Bearer"
+DOWNLOADS_PATH = "/downloads"
+DOWNLOAD_PATH = DOWNLOADS_PATH + "/{download_id:int}"
+FORMATS_PATH = "/formats"
 INTERNAL_ERROR = "Internal Server Error"
 INVALID_BODY_ERROR = 'The body must be a JSON object with the "username" and "password" strings.'
 INVALID_CREDENTIALS_ERROR = "Invalid username or password."
+INVALID_DOWNLOAD_ERROR = (
+    'The body must be a JSON object with the "url", "kind", and "format_id" strings, '
+    'and optionally the "file_name" string and the "retain" boolean.'
+)
+INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" and "kind" strings.'
 INVALID_TOKEN_ERROR = "Missing, invalid, or expired token."
 NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+UNKNOWN_DOWNLOAD_ERROR = "Unknown download."
 
 
 class AuthEndpoint(HTTPEndpoint):
@@ -59,12 +70,7 @@ class AuthEndpoint(HTTPEndpoint):
             HTTPException: With status 400 if the body is malformed,
                 or 401 if the credentials are not valid.
         """
-        try:
-            body = await request.json()
-        except (RecursionError, ValueError) as err:
-            raise HTTPException(status_code=400, detail=INVALID_BODY_ERROR) from err
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail=INVALID_BODY_ERROR)
+        body = await _get_json_object(request, INVALID_BODY_ERROR)
         username = body.get("username")
         password = body.get("password")
         if not isinstance(username, str) or not isinstance(password, str):
@@ -81,6 +87,145 @@ class AuthEndpoint(HTTPEndpoint):
             },
             headers=NO_STORE_HEADERS,
         )
+
+
+class DownloadEndpoint(HTTPEndpoint):
+    """A download of the authenticated user."""
+
+    async def get(self, request: Request) -> JSONResponse:
+        """Get a download, to check its status.
+
+        Args:
+            request: The request, with the identifier of the download in its path.
+
+        Returns:
+            The download.
+
+        Raises:
+            HTTPException: With status 401 if the token is not valid, or 404 if
+                the download does not exist or it is the one of another user.
+        """
+        download = downloads.get(require_user(request), request.path_params["download_id"])
+        if download is None:
+            raise HTTPException(status_code=404, detail=UNKNOWN_DOWNLOAD_ERROR)
+        return JSONResponse(_download_json(download), headers=NO_STORE_HEADERS)
+
+
+class DownloadsEndpoint(HTTPEndpoint):
+    """The downloads of the authenticated user."""
+
+    async def get(self, request: Request) -> JSONResponse:
+        """List the downloads of the user.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The downloads, the most recent first.
+
+        Raises:
+            HTTPException: With status 401, if the token is not valid.
+        """
+        return JSONResponse(
+            {
+                "downloads": [
+                    _download_json(download)
+                    for download in downloads.list_for_user(require_user(request))
+                ]
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def post(self, request: Request) -> JSONResponse:
+        """Start the download of a URL, in background.
+
+        Args:
+            request: The request, whose body is a JSON object with the ``url``, ``kind``,
+                and ``format_id`` strings, and optionally the ``file_name`` string
+                and the ``retain`` boolean.
+
+        Returns:
+            The queued download, with its location to check its status.
+
+        Raises:
+            HTTPException: With status 400 if the body is malformed,
+                or 401 if the token is not valid.
+        """
+        username = require_user(request)
+        body = await _get_json_object(request, INVALID_DOWNLOAD_ERROR)
+        url = body.get("url")
+        kind = body.get("kind")
+        format_id = body.get("format_id")
+        file_name = body.get("file_name", "")
+        retain = body.get("retain", False)
+        if (
+            not isinstance(url, str)
+            or not isinstance(kind, str)
+            or not isinstance(format_id, str)
+            or not isinstance(file_name, str)
+            or not isinstance(retain, bool)
+        ):
+            raise HTTPException(status_code=400, detail=INVALID_DOWNLOAD_ERROR)
+        try:
+            download = downloads.create(
+                username, url, kind, format_id, file_name=file_name, retain=retain
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        downloads.start(download.id)
+        return JSONResponse(
+            _download_json(download),
+            status_code=202,
+            headers=NO_STORE_HEADERS | {"Location": f"{API_PREFIX}{DOWNLOADS_PATH}/{download.id}"},
+        )
+
+
+class FormatsEndpoint(HTTPEndpoint):
+    """The formats that a URL can be downloaded in."""
+
+    async def post(self, request: Request) -> JSONResponse:
+        """List the formats that a URL can be downloaded in.
+
+        Args:
+            request: The request, whose body is a JSON object
+                with the ``url`` and ``kind`` strings.
+
+        Returns:
+            The title and the duration of the video,
+            and its formats of the kind, the best quality first.
+
+        Raises:
+            HTTPException: With status 400 if the body is malformed, 401 if the token
+                is not valid, or 422 if the URL cannot be analyzed.
+        """
+        require_user(request)
+        body = await _get_json_object(request, INVALID_FORMATS_ERROR)
+        url = body.get("url")
+        kind = body.get("kind")
+        if not isinstance(url, str) or not isinstance(kind, str):
+            raise HTTPException(status_code=400, detail=INVALID_FORMATS_ERROR)
+        try:
+            # the analysis takes seconds: do not block the other requests meanwhile
+            analysis = await asyncio.to_thread(ytdlp.analyze, url, kind)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except ytdlp.YtdlpError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return JSONResponse(dataclasses.asdict(analysis), headers=NO_STORE_HEADERS)
+
+
+def _download_json(download: downloads.Download) -> dict[str, Any]:
+    """Describe a download to its user.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The fields of the download, without its user.
+    """
+    fields = dataclasses.asdict(download)
+    del fields["username"]
+    return fields
 
 
 async def _error_response(request: Request, exc: Exception) -> JSONResponse:
@@ -117,6 +262,28 @@ def _get_bearer_token(request: Request) -> str:
     if scheme.lower() != BEARER_SCHEME.lower() or not token:
         raise _unauthorized()
     return token
+
+
+async def _get_json_object(request: Request, error: str) -> dict[str, Any]:
+    """Get the JSON object in the body of a request.
+
+    Args:
+        request: The request.
+        error: The message of the error, describing the expected body.
+
+    Returns:
+        The JSON object.
+
+    Raises:
+        HTTPException: With status 400, if the body is not a JSON object.
+    """
+    try:
+        body = await request.json()
+    except (RecursionError, ValueError) as err:
+        raise HTTPException(status_code=400, detail=error) from err
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail=error)
+    return body
 
 
 def _unauthorized() -> HTTPException:
@@ -163,7 +330,12 @@ api = Starlette(
                     Exception: _error_response,
                     HTTPException: _error_response,
                 },
-                routes=[Route(AUTH_PATH, AuthEndpoint)],
+                routes=[
+                    Route(AUTH_PATH, AuthEndpoint),
+                    Route(DOWNLOAD_PATH, DownloadEndpoint),
+                    Route(DOWNLOADS_PATH, DownloadsEndpoint),
+                    Route(FORMATS_PATH, FormatsEndpoint),
+                ],
             ),
         ),
     ],

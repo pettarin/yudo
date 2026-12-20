@@ -7,6 +7,12 @@
 
 ## Setup Development Environment
 
+`yt-dlp` needs two programs, to be found in the `PATH`:
+
+- `ffmpeg`, to add the audio track to the video formats that have none;
+- a JavaScript runtime, `deno` or `node`, to list all the formats of YouTube:
+  without it, `yt-dlp` logs a warning and some formats may be missing.
+
 Install from source in a virtual environment, with development extras:
 
 ```bash
@@ -41,6 +47,8 @@ Run the commands from the root directory of the project, which contains `rxconfi
 ```
 
 Then open `http://localhost:3000`: the login dialog is the default view.
+After signing in, submit the URL of a video and choose between video and audio only:
+"Analyze" lists the available formats, "Download" starts the download in background.
 
 > [!NOTE]
 > The first run downloads the frontend tools and packages into the `.web/` directory:
@@ -60,6 +68,7 @@ The application reads the following environment variables:
 |----------------------|------------------|------------------------------------------------------------|
 | `YUDO_COOKIE_SECURE` | `false`          | If `true`, the session cookie is sent over HTTPS only (\*) |
 | `YUDO_DB_PATH`       | `./yudo.sqlite3` | Path of the SQLite DB file, created if missing             |
+| `YUDO_DOWNLOADS_DIR` | `./downloads`    | Directory of the downloaded files, created if missing      |
 
 (\*) The value is compiled into the frontend: it is read when the frontend is built,
 not when the application starts.
@@ -79,6 +88,32 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 - A token of the REST API is a login session too: it is stored in the same table,
   it lasts 7 days as well, and it is accepted as the `yudo_session` cookie (and vice versa).
 - No user is created automatically, the test user included.
+- Every action for a user (analysis, download) checks the session again,
+  so that an expired or deleted session cannot be used from a page left open.
+
+
+## Downloads
+
+- "Analyze" asks `yt-dlp` for the formats of the URL, without downloading anything.
+  The video formats are sorted by resolution, frame rate, and bitrate;
+  the audio-only formats by bitrate and sample rate; always from the best to the worst.
+- A video format without audio track is downloaded together with the best audio track,
+  and `ffmpeg` merges them: if the two do not fit in the container of the video,
+  the result is a Matroska file (`.mkv`).
+- A download is a row of the `downloads` table, and runs in a thread of the backend:
+  it does not need the browser to stay open. At most 2 downloads run at the same time.
+- The status of a download is `queued`, `downloading`, `completed`, or `failed`
+  (with the error of `yt-dlp`).
+- The files of the download with identifier `N` are in the `N/` subdirectory
+  of the downloads directory. The file is named after the title of the video,
+  or as the user asked: the extension is always added.
+- Unless the download is marked as "to be retained", its file is deleted 1 hour
+  after the download completed, and its status becomes `expired`:
+  a task of the backend looks for the expired files every minute.
+- A download interrupted by a restart of the application is marked as `failed`
+  when the application starts again.
+- Only single videos with `http://` or `https://` URLs are accepted:
+  no playlists, no live streams.
 
 
 ## REST API
@@ -93,6 +128,22 @@ $ curl -X POST http://localhost:8000/api/v1/auth \
        -d '{"username": "yudo", "password": "yudo"}'
 {"access_token":"<token>","expires_in":604800,"token_type":"Bearer"}
 
+# List the video formats of a URL, the best first ("kind" can be "video" or "audio")
+$ curl -X POST http://localhost:8000/api/v1/formats \
+       -H 'Authorization: Bearer <token>' \
+       -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "video"}'
+{"duration_seconds":19,"formats":[{"id":"18","label":"320x240 · 15 fps · mp4 · ...",...},...],
+ "kind":"video","title":"...","url":"https://www.youtube.com/watch?v=..."}
+
+# Start the download of a format, in background
+$ curl -X POST http://localhost:8000/api/v1/downloads \
+       -H 'Authorization: Bearer <token>' \
+       -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "video", "format_id": "18"}'
+{"id":1,"status":"queued",...}
+
+# Check the status of the download, until it is "completed" or "failed"
+$ curl http://localhost:8000/api/v1/downloads/1 -H 'Authorization: Bearer <token>'
+
 # Revoke the token
 $ curl -X DELETE http://localhost:8000/api/v1/auth \
        -H 'Authorization: Bearer <token>'
@@ -102,8 +153,20 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 |-----------------------|----------------------------------------------------------|--------------------------------------------------------|
 | `POST /api/v1/auth`   | JSON object with the `username` and `password` strings   | `200`, with `access_token`, `expires_in` (seconds), and `token_type`; `400` if the body is malformed; `401` if the credentials are not valid |
 | `DELETE /api/v1/auth` | `Authorization: Bearer <token>` header                   | `204`, and the token is no longer valid; `401` if the token is missing, unknown, or expired |
+| `POST /api/v1/formats` | JSON object with the `url` and `kind` (`video` or `audio`) strings | `200`, with `title`, `duration_seconds`, `kind`, `url`, and `formats`, the best first; `400` if the body is malformed; `422` if the URL cannot be analyzed |
+| `POST /api/v1/downloads` | JSON object with the `url`, `kind`, and `format_id` strings, and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
+| `GET /api/v1/downloads` | | `200`, with the `downloads` of the user, the most recent first |
+| `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
 
-- The other endpoints will require the `Authorization: Bearer <token>` header as well.
+- All the endpoints but `POST /api/v1/auth` require the `Authorization: Bearer <token>` header,
+  and answer `401` without a valid token.
+- A format has the `id` to ask for its download, a `label` describing it, and the single values:
+  `ext`, `resolution`, `fps`, `video_codec`, `audio_codec`, `bitrate_kbps`, `sample_rate_hz`,
+  `size_bytes`, `has_audio`, and `note`. The unknown values are `null` or empty.
+- A download has `id`, `url`, `kind`, `format_id`, `title`, `file_name`, `retain`, `status`,
+  `error`, and the `created_at`, `completed_at`, and `expires_at` times,
+  in seconds since the epoch (see [Downloads](#downloads)).
+  The file itself cannot be fetched through the API yet.
 - The errors are JSON objects too, e.g. `{"error": "Invalid username or password."}`.
   A `401` for a missing or invalid token has the `WWW-Authenticate: Bearer` header.
 - All the responses have the `Cache-Control: no-store` header.
@@ -156,7 +219,9 @@ The image builds the frontend as static files, and serves them and the backend
 on port 8000 with `gunicorn` and its `asgi` worker.
 The container port is published on `127.0.0.1:8000` only.
 
-The SQLite DB is stored in the Docker volume `yudo_data`, mounted on `/data`.
+The SQLite DB is stored in the Docker volume `yudo_data`, mounted on `/data`,
+and the downloaded files in the Docker volume `yudo_downloads`, mounted on `/downloads`.
+The image includes `ffmpeg` and `deno`, which `yt-dlp` needs.
 
 The following variables can be set in the environment, or in the `docker/.env` file
 (not under version control):
@@ -248,18 +313,22 @@ yudo/
 │       ├── auth.py                         # users, passwords, and login sessions
 │       ├── cli.py                          # the yudo-admin command line tool
 │       ├── db.py                           # access to the SQLite DB
-│       ├── pages.py                        # pages and components (login dialog)
-│       └── state.py                        # state and event handlers
+│       ├── downloads.py                    # downloads: records, execution, deletion
+│       ├── pages.py                        # pages and components (login dialog, forms)
+│       ├── state.py                        # state and event handlers
+│       └── ytdlp.py                        # formats and downloads, with yt-dlp
 ├── tests/
 │   ├── __init__.py
-│   ├── conftest.py                         # shared fixtures (temporary DB, test user)
+│   ├── conftest.py                         # shared fixtures (temporary DB, fake yt-dlp)
 │   ├── test_api.py
 │   ├── test_auth.py
 │   ├── test_cli.py
 │   ├── test_db.py
+│   ├── test_downloads.py
 │   ├── test_package.py                     # package metadata tests
 │   ├── test_pages.py
-│   └── test_state.py
+│   ├── test_state.py
+│   └── test_ytdlp.py
 ├── .dockerignore
 ├── LICENSE
 ├── MANIFEST.in

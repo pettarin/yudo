@@ -21,6 +21,8 @@ services:
     restart: unless-stopped
     volumes:
       - yudo_data:/data
+      - yudo_downloads:/downloads
 
 volumes:
   yudo_data:
+  yudo_downloads:

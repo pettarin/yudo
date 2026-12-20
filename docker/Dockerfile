@@ -36,6 +36,9 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
+# deno is the JavaScript runtime that yt-dlp needs to list all the formats of YouTube
+COPY --from=denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
+
 WORKDIR /app
 
 COPY LICENSE README.md pyproject.toml rxconfig.py ./
@@ -43,10 +46,11 @@ COPY src ./src
 
 RUN pip install --no-cache-dir .
 
-# the SQLite DB lives in /data, backed by a Docker volume
+# the SQLite DB lives in /data and the downloaded files in /downloads,
+# each backed by a Docker volume
 RUN useradd --create-home yudo \
-    && mkdir /data \
-    && chown yudo:yudo /data
+    && mkdir /data /downloads \
+    && chown yudo:yudo /data /downloads
 
 # Reflex writes into .web/backend when it starts, the rest is read-only
 COPY --from=frontend --chown=yudo:yudo /app/.web/backend ./.web/backend
@@ -54,7 +58,7 @@ COPY --from=frontend /app/.web/build/client ./.web/build/client
 COPY --from=frontend /app/.web/routes.json ./.web/routes.json
 
 USER yudo
-VOLUME /data
+VOLUME /data /downloads
 
 # The variables starting with "__" are internal to Reflex (checked with 0.12.1):
 # `reflex run --env prod --single-port` sets them to make the backend
@@ -62,6 +66,7 @@ VOLUME /data
 ENV REFLEX_ENV_MODE=prod \
     REFLEX_STATES_WORKDIR=/tmp/yudo-states \
     YUDO_DB_PATH=/data/yudo.sqlite3 \
+    YUDO_DOWNLOADS_DIR=/downloads \
     __REFLEX_MOUNT_FRONTEND_COMPILED_APP=true \
     __REFLEX_SKIP_COMPILE=true
 

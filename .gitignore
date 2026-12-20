@@ -82,6 +82,7 @@ assets/external/
 
 # local data files
 docker/.env
+downloads/
 *.db
 *.sqlite
 *.sqlite3

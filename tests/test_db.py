@@ -50,7 +50,7 @@ def test_connect_creates_the_tables():
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-    assert tables == {"sessions", "users"}
+    assert tables == {"downloads", "sessions", "users"}
 
 
 def test_connect_enforces_foreign_keys():

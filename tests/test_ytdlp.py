@@ -1,0 +1,330 @@
+"""Tests for the formats and the downloads obtained with yt-dlp.
+
+:copyright: Copyright (C) 2026 Alberto Pettarin
+:license: GNU General Public License v3.0 (see the LICENSE file for details)
+"""
+
+from pathlib import Path
+
+import pytest
+from yt_dlp.utils import DownloadError
+
+from tests.conftest import TEST_URL
+from yudo import ytdlp
+
+
+def _formats_by_id(kind: str) -> dict[str, ytdlp.Format]:
+    return {fmt.id: fmt for fmt in ytdlp.analyze(TEST_URL, kind).formats}
+
+
+def test_analyze_describes_the_audio_formats(fake_ytdlp):
+    formats = _formats_by_id(ytdlp.KIND_AUDIO)
+    assert formats["140"] == ytdlp.Format(
+        audio_codec="mp4a",
+        bitrate_kbps=130,
+        ext="m4a",
+        fps=None,
+        has_audio=True,
+        id="140",
+        label="130 kbps · 44.1 kHz · m4a · mp4a · 3.1 MB · medium",
+        note="medium",
+        resolution="",
+        sample_rate_hz=44100,
+        size_bytes=3092880,
+        video_codec="",
+    )
+    assert formats["139"].label == "49 kbps · 22.05 kHz · m4a · mp4a · 117 kB · low"
+    assert formats["249"].label == "49 kbps · 48 kHz · webm · opus · 1 kB"
+    assert formats["233"].label == "mp4 · Default, low"
+    assert formats["233"].bitrate_kbps is None
+
+
+def test_analyze_describes_the_video(fake_ytdlp):
+    analysis = ytdlp.analyze(f"  {TEST_URL}\n", ytdlp.KIND_VIDEO)
+    assert analysis.duration_seconds == 19
+    assert analysis.kind == ytdlp.KIND_VIDEO
+    assert analysis.title == "Me at the zoo"
+    assert analysis.url == TEST_URL
+
+
+def test_analyze_describes_the_video_formats(fake_ytdlp):
+    formats = _formats_by_id(ytdlp.KIND_VIDEO)
+    assert formats["137"] == ytdlp.Format(
+        audio_codec="",
+        bitrate_kbps=4400,
+        ext="mp4",
+        fps=30,
+        has_audio=False,
+        id="137",
+        label="1920x1080 · 30 fps · mp4 · avc1 · 4400 kbps · 120.0 MB · "
+        "video only, best audio added",
+        note="",
+        resolution="1920x1080",
+        sample_rate_hz=None,
+        size_bytes=120000000,
+        video_codec="avc1",
+    )
+    assert formats["18"].has_audio
+    assert formats["18"].audio_codec == "mp4a"
+    assert formats["18"].label == "320x240 · 15 fps · mp4 · avc1 · 267 kbps · 635 kB"
+    assert formats["160"].label == (
+        "192x144 · 15 fps · mp4 · avc1 · 83 kbps · 195 kB · 144p · video only, best audio added"
+    )
+    assert formats["hls-720"].label == "720p · mp4"
+    assert formats["hls-720"].resolution == "720p"
+    assert formats["http-0"].label == "unknown resolution · flv"
+    assert formats["http-0"].has_audio
+
+
+def test_analyze_does_not_download(fake_ytdlp):
+    ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+    assert fake_ytdlp.calls == [(TEST_URL, False)]
+    assert fake_ytdlp.options["js_runtimes"] == {"deno": {}, "node": {}}
+    assert fake_ytdlp.options["noplaylist"] is True
+    assert fake_ytdlp.options["playlistend"] == 1
+    assert fake_ytdlp.options["quiet"] is True
+    assert fake_ytdlp.options["socket_timeout"] == ytdlp.SOCKET_TIMEOUT_SECONDS
+
+
+def test_analyze_lists_the_audio_formats_from_the_best(fake_ytdlp):
+    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_AUDIO).formats
+    # same bitrate: the highest sample rate first; unknown bitrate: last
+    assert [fmt.id for fmt in formats] == ["140", "249", "139", "233"]
+
+
+def test_analyze_lists_the_video_formats_from_the_best(fake_ytdlp):
+    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO).formats
+    # same resolution: the highest frame rate, then the highest bitrate, first;
+    # no storyboard, no audio-only format, no format whose identifier cannot be selected
+    assert [fmt.id for fmt in formats] == ["299", "137", "hls-720", "18", "242", "160", "http-0"]
+
+
+def test_analyze_prefers_the_formats_that_yt_dlp_prefers_when_they_are_equal(fake_ytdlp):
+    fake_ytdlp.info["formats"] = [
+        {"format_id": "worse", "vcodec": "vp9", "acodec": "none", "height": 720},
+        {"format_id": "better", "vcodec": "av01", "acodec": "none", "height": 720},
+    ]
+    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO).formats
+    assert [fmt.id for fmt in formats] == ["better", "worse"]
+
+
+def test_analyze_rejects_a_live_stream(fake_ytdlp):
+    fake_ytdlp.info["is_live"] = True
+    with pytest.raises(ytdlp.YtdlpError, match="Live streams"):
+        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+
+
+@pytest.mark.parametrize("info", [{"_type": "playlist"}, {"entries": []}])
+def test_analyze_rejects_a_playlist(fake_ytdlp, info):
+    fake_ytdlp.info = info
+    with pytest.raises(ytdlp.YtdlpError, match="Playlists"):
+        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+
+
+def test_analyze_rejects_a_url_that_yt_dlp_cannot_analyze(fake_ytdlp):
+    fake_ytdlp.error = DownloadError("ERROR: [generic] Unsupported URL")
+    with pytest.raises(ytdlp.YtdlpError) as error:
+        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+    assert str(error.value) == "[generic] Unsupported URL"
+
+
+@pytest.mark.parametrize(
+    ("kind", "formats", "message"),
+    [
+        (ytdlp.KIND_AUDIO, [{"format_id": "18", "vcodec": "avc1", "acodec": "mp4a"}], "audio-only"),
+        (ytdlp.KIND_VIDEO, [{"format_id": "140", "vcodec": "none", "acodec": "mp4a"}], "video"),
+        (ytdlp.KIND_VIDEO, None, "video"),
+    ],
+)
+def test_analyze_rejects_a_video_without_formats_of_the_kind(fake_ytdlp, kind, formats, message):
+    fake_ytdlp.info["formats"] = formats
+    with pytest.raises(ytdlp.YtdlpError, match=f"No {message} format"):
+        ytdlp.analyze(TEST_URL, kind)
+
+
+@pytest.mark.parametrize("kind", ["", "Video", "both"])
+def test_analyze_rejects_an_invalid_kind(fake_ytdlp, kind):
+    with pytest.raises(ValueError, match="kind"):
+        ytdlp.analyze(TEST_URL, kind)
+    assert fake_ytdlp.calls == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "example.com/video",
+        "file:///etc/passwd",
+        "ftp://example.com/video",
+        "http://",
+        "http://[::1",
+        "https://example.com/" + "a" * ytdlp.URL_MAX_LENGTH,
+    ],
+)
+def test_analyze_rejects_an_invalid_url(fake_ytdlp, url):
+    with pytest.raises(ValueError, match="URL"):
+        ytdlp.analyze(url, ytdlp.KIND_VIDEO)
+    assert fake_ytdlp.calls == []
+
+
+def test_download_adds_the_best_audio_to_a_video(fake_ytdlp, tmp_path):
+    ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "137", tmp_path)
+    assert fake_ytdlp.calls == [(TEST_URL, True)]
+    assert fake_ytdlp.options["format"] == "137+bestaudio/137"
+    assert fake_ytdlp.options["noplaylist"] is True
+
+
+def test_download_does_not_add_a_video_to_an_audio(fake_ytdlp, tmp_path):
+    ytdlp.download(TEST_URL, ytdlp.KIND_AUDIO, "140", tmp_path)
+    assert fake_ytdlp.options["format"] == "140"
+
+
+def test_download_does_not_repeat_the_extension_typed_by_the_user(fake_ytdlp, tmp_path):
+    fake_ytdlp.ext = "m4a"
+    downloaded = ytdlp.download(TEST_URL, ytdlp.KIND_AUDIO, "140", tmp_path, "song.M4A")
+    assert downloaded.path == tmp_path / "song.M4A"
+    assert [path.name for path in tmp_path.iterdir()] == ["song.M4A"]
+
+
+def test_download_names_the_file_after_the_title_by_default(fake_ytdlp, tmp_path):
+    directory = tmp_path / "new" / "directory"
+    downloaded = ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", directory)
+    assert fake_ytdlp.options["outtmpl"] == {"default": ytdlp.DEFAULT_OUTPUT_TEMPLATE}
+    assert downloaded == ytdlp.Downloaded(
+        path=directory / "Me at the zoo [abc].mp4", title="Me at the zoo"
+    )
+    assert downloaded.path.read_bytes() == b"media"
+
+
+@pytest.mark.parametrize(
+    ("file_name", "expected"),
+    [
+        ("my video", "my video.mp4"),
+        ("  my video  ", "my video.mp4"),
+        ("100% zoo", "100% zoo.mp4"),
+        ("%(title)s", "%(title)s.mp4"),
+        ("..hidden", "hidden.mp4"),
+        ("my.video.mov", "my.video.mov.mp4"),
+    ],
+)
+def test_download_names_the_file_as_the_user_asks(fake_ytdlp, tmp_path, file_name, expected):
+    downloaded = ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path, file_name)
+    assert downloaded.path == tmp_path / expected
+    assert downloaded.path.is_file()
+
+
+@pytest.mark.parametrize("file_name", ["../../etc/passwd", "/etc/passwd", "a/b", "a\\b"])
+def test_download_never_leaves_its_directory(fake_ytdlp, tmp_path, file_name):
+    directory = tmp_path / "directory"
+    downloaded = ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", directory, file_name)
+    assert downloaded.path.parent == directory
+    assert [path.name for path in directory.iterdir()] == [downloaded.path.name]
+
+
+def test_download_rejects_a_live_stream(fake_ytdlp, tmp_path):
+    fake_ytdlp.info["is_live"] = True
+    fake_ytdlp.skip_download = True
+    with pytest.raises(ytdlp.YtdlpError, match="Live streams"):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path)
+    assert fake_ytdlp.options["match_filter"] is ytdlp._refuse_live
+
+
+def test_download_rejects_a_playlist(fake_ytdlp, tmp_path):
+    fake_ytdlp.info = {"_type": "playlist", "entries": []}
+    fake_ytdlp.skip_download = True
+    with pytest.raises(ytdlp.YtdlpError, match="Playlists"):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path)
+
+
+def test_download_rejects_a_too_long_file_name(fake_ytdlp, tmp_path):
+    with pytest.raises(ValueError, match="file name"):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path, "a" * 151)
+    assert fake_ytdlp.calls == []
+
+
+def test_download_rejects_a_url_that_yt_dlp_cannot_download(fake_ytdlp, tmp_path):
+    fake_ytdlp.error = DownloadError("ERROR: Requested format is not available")
+    with pytest.raises(ytdlp.YtdlpError) as error:
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path)
+    assert str(error.value) == "Requested format is not available"
+
+
+@pytest.mark.parametrize("format_id", ["", "18+140", "best/worst", "18[height>100]", "1 8", "a,b"])
+def test_download_rejects_an_invalid_format(fake_ytdlp, tmp_path, format_id):
+    with pytest.raises(ValueError, match="format"):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, format_id, tmp_path)
+    assert fake_ytdlp.calls == []
+
+
+def test_download_rejects_an_invalid_kind(fake_ytdlp, tmp_path):
+    with pytest.raises(ValueError, match="kind"):
+        ytdlp.download(TEST_URL, "both", "18", tmp_path)
+    assert fake_ytdlp.calls == []
+
+
+def test_download_rejects_an_invalid_url(fake_ytdlp, tmp_path):
+    with pytest.raises(ValueError, match="URL"):
+        ytdlp.download("file:///etc/passwd", ytdlp.KIND_VIDEO, "18", tmp_path)
+    assert fake_ytdlp.calls == []
+
+
+def test_download_reports_that_nothing_was_downloaded(fake_ytdlp, tmp_path):
+    fake_ytdlp.skip_download = True
+    with pytest.raises(ytdlp.YtdlpError, match="No file"):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ({"is_live": True}, "Live streams are not supported."),
+        ({"is_live": False}, None),
+        ({}, None),
+    ],
+)
+def test_refuse_live_skips_the_live_streams_only(info, expected):
+    assert ytdlp._refuse_live(info, incomplete=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (0, ""),
+        (1, "1 kB"),
+        (999_999, "999 kB"),
+        (1_000_000, "1.0 MB"),
+        (1_250_000_000, "1250.0 MB"),
+    ],
+)
+def test_size_label(size, expected):
+    assert ytdlp._size_label(size) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("song.mp3.mp3", "song.mp3"),
+        ("song.MP3.mp3", "song.MP3"),
+        ("song.mp3", "song.mp3"),
+        ("song.wav.mp3", "song.wav.mp3"),
+        (".mp3.mp3", ".mp3.mp3"),
+        ("song", "song"),
+    ],
+)
+def test_undouble_extension(tmp_path, name, expected):
+    path = tmp_path / name
+    path.write_bytes(b"media")
+    assert ytdlp._undouble_extension(path) == tmp_path / expected
+    assert [item.name for item in tmp_path.iterdir()] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("file_name", "expected"), [("", ""), ("   ", ""), ("...", ""), ("a" * 150, "a" * 150)]
+)
+def test_validate_file_name(file_name, expected):
+    assert ytdlp.validate_file_name(file_name) == expected
+
+
+def test_validate_file_name_removes_the_path_separators():
+    assert "/" not in ytdlp.validate_file_name("a/b")
+    assert Path(ytdlp.validate_file_name("../a")).name == ytdlp.validate_file_name("../a")
