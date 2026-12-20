@@ -14,12 +14,17 @@ and to download it, as a video file or as an audio-only file.
 
 > [!NOTE]
 > `yudo` is in the alpha stage:
-> this repository only contains the skeleton of the project.
+> only the user authentication is implemented so far.
+
+
+## Features
+
+- User authentication: the application asks for a username and a password,
+  and keeps the user signed in for 7 days
 
 
 ## Planned Features
 
-- User authentication
 - Download a video from an URL supported by `yt-dlp`,
   choosing the quality and the output file name
 - Download the audio only, e.g. in AAC/MP4, MP3, or OGG format
@@ -34,6 +39,21 @@ and to download it, as a video file or as an audio-only file.
 - Python 3.13 or later
 - Docker with `docker compose`, to run the packaged application
 - `nginx`, to proxy the application
+
+
+## Quick Start
+
+```bash
+# Build the Docker image and run the application
+$ make docker-build
+$ make docker-up
+
+# Create a user (the command asks for the password)
+$ docker compose -f docker/docker-compose.yml exec yudo yudo-admin add-user alice
+```
+
+The application listens on `http://127.0.0.1:8000`, to be proxied by `nginx`:
+see [Development](docs/DEVELOPMENT.md) for the settings and for running it without Docker.
 
 
 ## Documentation

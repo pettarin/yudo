@@ -1,9 +1,20 @@
 services:
   yudo:
+    # The values of the variables can be set in a `.env` file in this directory,
+    # see docs/DEVELOPMENT.md.
     build:
+      args:
+        # Set to true when the application is served over HTTPS, then build again
+        YUDO_COOKIE_SECURE: ${YUDO_COOKIE_SECURE:-false}
       context: ..
       dockerfile: docker/Dockerfile
     image: yudo
+    environment:
+      # Key signing the browser sessions of Reflex, at least 32 bytes long.
+      # If empty, a temporary key is generated at every start.
+      REFLEX_SECRET_KEY: ${REFLEX_SECRET_KEY:-}
+      # nginx on the host is the one proxy to trust for the X-Forwarded-* headers
+      REFLEX_TRUSTED_PROXY_HOPS: ${REFLEX_TRUSTED_PROXY_HOPS:-1}
     # bound to localhost only: nginx on the host proxies the application
     ports:
       - "127.0.0.1:8000:8000"

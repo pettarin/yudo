@@ -9,6 +9,7 @@
 	clean \
 	coverage \
 	coverage-html \
+	dev-user \
 	dist \
 	docker-build \
 	docker-down \
@@ -28,12 +29,12 @@
 	reinstall-e-this \
 	reinstall-e-this-dev \
 	reinstall-e-this-dev-test \
+	run \
 	test \
 	test-all \
 	test-unit \
 	uninstall-this
 
-DOCKER_BUILD = docker build
 DOCKER_COMPOSE = docker compose
 
 help:
@@ -47,6 +48,7 @@ help:
 	@echo "  clean                      - Remove build artifacts and cache files"
 	@echo "  coverage                   - Run tests with coverage report (all formats)"
 	@echo "  coverage-html              - Run tests with coverage report in HTML format"
+	@echo "  dev-user                   - Create the test user (yudo / yudo) in the local DB"
 	@echo "  dist                       - Create distribution packages (same as build)"
 	@echo "  docker-build               - Build the Docker image"
 	@echo "  docker-down                - Stop the application run with docker compose"
@@ -57,6 +59,7 @@ help:
 	@echo "  reinstall-e-this           - Install package in editable mode"
 	@echo "  reinstall-e-this-dev       - Install package in editable mode with dev dependencies"
 	@echo "  reinstall-e-this-dev-test  - Install package in editable mode with dev dependencies and run all tests"
+	@echo "  run                        - Run the application in development mode"
 	@echo "  test                       - Synonym of test-all"
 	@echo "  test-all                   - Run all checks (tests, linter, and type checker)"
 	@echo "  test-unit                  - Run tests"
@@ -141,9 +144,16 @@ dist: \
 lint:
 	ruff format src/ tests/
 
+# run the application locally
+dev-user:
+	yudo-admin add-user yudo --password yudo
+
+run:
+	reflex run
+
 # docker specific
 docker-build:
-	$(DOCKER_BUILD) -f docker/Dockerfile -t yudo .
+	$(DOCKER_COMPOSE) -f docker/docker-compose.yml build
 
 docker-down:
 	$(DOCKER_COMPOSE) -f docker/docker-compose.yml down

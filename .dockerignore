@@ -1,0 +1,11 @@
+# Only what the image needs is sent to the Docker daemon:
+# in particular, no local DB and no .env file.
+*
+!LICENSE
+!README.md
+!pyproject.toml
+!reflex.lock
+!rxconfig.py
+!src
+**/__pycache__
+**/*.egg-info

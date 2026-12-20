@@ -75,12 +75,13 @@ Thumbs.db
 CLAUDE.md
 PLAN*.md
 
-# Reflex
-.states/
-.web/
+# Reflex (keep `.states` and `.web` as they are: Reflex adds them back otherwise)
+.states
+.web
 assets/external/
 
 # local data files
+docker/.env
 *.db
 *.sqlite
 *.sqlite3
