@@ -5,22 +5,27 @@
 """
 
 import asyncio
+import json
 import os
+import secrets
 from collections.abc import AsyncIterator
 
 import reflex as rx
 
-from yudo import auth, downloads, ytdlp
+from yudo import api, auth, downloads, ytdlp
 
 COOKIE_SECURE_ENV_VAR = "YUDO_COOKIE_SECURE"
 DOWNLOAD_STARTED = "Download started in background: "
 FILE_NAME_FIELD = "file_name"
 FORMAT_ERROR = "Select one of the formats."
 FORMAT_FIELD = "format"
+HISTORY_PAGE_SIZE = 20
+HISTORY_REFRESH_SECONDS = 3
+HISTORY_ROUTE = "/history"
+HOME_ROUTE = "/"
 KIND_FIELD = "kind"
 LOGIN_ERROR = "Invalid username or password."
 RETAIN_FIELD = "retain"
-SESSION_COOKIE_NAME = "yudo_session"
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
 URL_FIELD = "url"
 
@@ -48,12 +53,36 @@ class AuthState(rx.State):
     error: str = ""
     session_token: str = rx.Cookie(
         "",
-        name=SESSION_COOKIE_NAME,
+        name=auth.SESSION_COOKIE_NAME,
         max_age=auth.SESSION_TTL_SECONDS,
         same_site="strict",
         secure=_cookie_secure(),
     )
     username: str = ""
+
+    def _get_username(self) -> str:
+        """Check the session cookie against the DB, before acting for the user.
+
+        The state alone is not enough: the session can expire, or be deleted,
+        while the page is open.
+
+        Returns:
+            The name of the authenticated user, or an empty string
+            after signing the client out.
+        """
+        username = auth.get_session_username(self.session_token) or ""
+        if not username:
+            self._sign_out()
+        return username
+
+    def _sign_out(self) -> None:
+        """Forget the session and what the user did, in this state and in the other ones."""
+        parent = self.parent_state
+        if isinstance(parent, AuthState):
+            # a substate: its siblings must forget the user too
+            parent._sign_out()
+        else:
+            self.reset()
 
     @rx.event
     def check_session(self) -> None:
@@ -120,23 +149,6 @@ class DownloadState(AuthState):
     download_error: str = ""
     formats: list[ytdlp.Format] = []
     is_analyzing: bool = False
-
-    def _get_username(self) -> str:
-        """Check the session cookie against the DB, before acting for the user.
-
-        The state alone is not enough: the session can expire, or be deleted,
-        while the page is open.
-
-        Returns:
-            The name of the authenticated user, or an empty string
-            after signing the client out.
-        """
-        username = auth.get_session_username(self.session_token) or ""
-        if not username:
-            self.session_token = ""
-            self.username = ""
-            self.reset()
-        return username
 
     @rx.event
     async def analyze(self, form_data: dict[str, str]) -> AsyncIterator[None]:
@@ -216,3 +228,147 @@ class DownloadState(AuthState):
             Whether there are formats to choose from.
         """
         return len(self.formats) > 0
+
+
+class HistoryState(AuthState):
+    """The downloads of the user, one page at a time, refreshed while they are shown.
+
+    Attributes:
+        entries: The downloads of the current page, the most recent first.
+        offset: The number of downloads before the current page.
+        total: The number of downloads of the user.
+    """
+
+    entries: list[downloads.Download] = []
+    offset: int = 0
+    total: int = 0
+    # identifies the last time the history was opened: the refreshes
+    # scheduled by the previous ones carry another value, and stop
+    _poll_id: str = ""
+
+    def _reload(self) -> bool:
+        """Read the current page of the downloads of the user from the DB.
+
+        Returns:
+            Whether the client is still authenticated.
+        """
+        username = self._get_username()
+        if not username:
+            return False
+        self.total = downloads.count_for_user(username)
+        self.entries = downloads.list_for_user(
+            username, limit=HISTORY_PAGE_SIZE, offset=self.offset
+        )
+        return True
+
+    def _schedule_refresh(self) -> rx.event.EventSpec:
+        """Ask the browser to refresh the history in a few seconds.
+
+        The browser keeps the timer, so the refreshes stop when it closes the page.
+
+        Returns:
+            The event that makes the browser wait, then call ``refresh``.
+        """
+        return rx.call_script(
+            "new Promise((resolve) => setTimeout("
+            f"() => resolve({json.dumps(self._poll_id)}), {HISTORY_REFRESH_SECONDS * 1000}))",
+            callback=HistoryState.refresh,
+        )
+
+    @rx.event
+    def download_file(self, download_id: int) -> rx.event.EventSpec | None:
+        """Make the browser save the file of a download, if the download still has it.
+
+        Args:
+            download_id: The identifier of the download.
+
+        Returns:
+            The event that makes the browser ask the REST API for the file, or None
+            if the client was signed out, or the file is not there: e.g. it expired meanwhile.
+        """
+        username = self._get_username()
+        if not username:
+            return None
+        download = downloads.get(username, download_id)
+        if download is None or download.status != downloads.STATUS_COMPLETED:
+            self._reload()
+            return None
+        # the backend as the browser reaches it: in development, the pages are elsewhere
+        backend_url = self.router.session.backend_url.rstrip("/")
+        return rx.download(url=rx.Var.create(backend_url + api.get_file_route(download.id)))
+
+    @rx.var
+    def has_entries(self) -> bool:
+        """Whether the current page has some downloads.
+
+        Returns:
+            Whether there are downloads to show.
+        """
+        return len(self.entries) > 0
+
+    @rx.var
+    def has_next_page(self) -> bool:
+        """Whether there are downloads older than the ones of the current page.
+
+        Returns:
+            Whether there is a next page.
+        """
+        return self.offset + HISTORY_PAGE_SIZE < self.total
+
+    @rx.var
+    def has_previous_page(self) -> bool:
+        """Whether there are downloads more recent than the ones of the current page.
+
+        Returns:
+            Whether there is a previous page.
+        """
+        return self.offset > 0
+
+    @rx.event
+    def load(self) -> rx.event.EventSpec | None:
+        """Show the most recent downloads, and keep them refreshed, when the history opens.
+
+        Returns:
+            The event that schedules the next refresh, or None if the client was signed out.
+        """
+        self.offset = 0
+        self._poll_id = secrets.token_hex(8)
+        return self._schedule_refresh() if self._reload() else None
+
+    @rx.event
+    def next_page(self) -> None:
+        """Show the downloads older than the ones of the current page, if any."""
+        if self.has_next_page:
+            self.offset += HISTORY_PAGE_SIZE
+            self._reload()
+
+    @rx.var
+    def page_label(self) -> str:
+        """Which downloads the current page shows, e.g. ``21-40 of 57``.
+
+        Returns:
+            The positions of the first and the last download of the page, and the total.
+        """
+        return f"{self.offset + 1}-{self.offset + len(self.entries)} of {self.total}"
+
+    @rx.event
+    def previous_page(self) -> None:
+        """Show the downloads more recent than the ones of the current page, if any."""
+        if self.has_previous_page:
+            self.offset = max(0, self.offset - HISTORY_PAGE_SIZE)
+            self._reload()
+
+    @rx.event
+    def refresh(self, poll_id: str) -> rx.event.EventSpec | None:
+        """Refresh the current page, when the timer of the browser expires.
+
+        Args:
+            poll_id: The identifier of the opening of the history that scheduled the refresh.
+
+        Returns:
+            The event that schedules the next refresh, or None if the refreshes stop:
+            the history was opened again or left meanwhile, or the client was signed out.
+        """
+        if poll_id != self._poll_id or self.router.url.path.rstrip("/") != HISTORY_ROUTE:
+            return None
+        return self._schedule_refresh() if self._reload() else None

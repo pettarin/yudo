@@ -49,6 +49,8 @@ Run the commands from the root directory of the project, which contains `rxconfi
 Then open `http://localhost:3000`: the login dialog is the default view.
 After signing in, submit the URL of a video and choose between video and audio only:
 "Analyze" lists the available formats, "Download" starts the download in background.
+"History", in the header, lists the downloads and their status,
+with a "Download" button to save the file of each completed one.
 
 > [!NOTE]
 > The first run downloads the frontend tools and packages into the `.web/` directory:
@@ -88,7 +90,11 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 - A token of the REST API is a login session too: it is stored in the same table,
   it lasts 7 days as well, and it is accepted as the `yudo_session` cookie (and vice versa).
 - No user is created automatically, the test user included.
-- Every action for a user (analysis, download) checks the session again,
+- The endpoint of the REST API that serves the file of a download accepts the
+  `yudo_session` cookie in place of the token, because a browser cannot add the token
+  to the request of a file to save. No other endpoint does: the cookie is sent
+  by the browser without the user asking for it, and it is `SameSite=Strict`.
+- Every action for a user (analysis, download, history) checks the session again,
   so that an expired or deleted session cannot be used from a page left open.
 
 
@@ -114,6 +120,15 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   when the application starts again.
 - Only single videos with `http://` or `https://` URLs are accepted:
   no playlists, no live streams.
+- The "History" page (`/history`) lists the downloads of the user, the most recent first,
+  20 per page, with their status: the `expired` ones too.
+  The times are shown in the time zone of the browser.
+- A completed download has a "Download" button, until its file is deleted:
+  the backend checks the session and the download, then the browser asks
+  the REST API for the file, authenticated by the session cookie.
+- While the "History" page is open, it reloads the downloads every 3 seconds.
+  The browser keeps the timer and asks the backend: the refreshes stop
+  when the page is closed or left, or when the user signs out.
 
 
 ## REST API
@@ -144,6 +159,14 @@ $ curl -X POST http://localhost:8000/api/v1/downloads \
 # Check the status of the download, until it is "completed" or "failed"
 $ curl http://localhost:8000/api/v1/downloads/1 -H 'Authorization: Bearer <token>'
 
+# List the downloads, the most recent first: here the second page of 20 of the ones that ended
+$ curl 'http://localhost:8000/api/v1/downloads?status=completed,failed&limit=20&offset=20' \
+       -H 'Authorization: Bearer <token>'
+{"downloads":[{"id":1,"status":"completed",...},...],"limit":20,"offset":20,"total":21}
+
+# Save the file of a completed download, with the name that the server gives it
+$ curl -OJ http://localhost:8000/api/v1/downloads/1/file -H 'Authorization: Bearer <token>'
+
 # Revoke the token
 $ curl -X DELETE http://localhost:8000/api/v1/auth \
        -H 'Authorization: Bearer <token>'
@@ -155,21 +178,24 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 | `DELETE /api/v1/auth` | `Authorization: Bearer <token>` header                   | `204`, and the token is no longer valid; `401` if the token is missing, unknown, or expired |
 | `POST /api/v1/formats` | JSON object with the `url` and `kind` (`video` or `audio`) strings | `200`, with `title`, `duration_seconds`, `kind`, `url`, and `formats`, the best first; `400` if the body is malformed; `422` if the URL cannot be analyzed |
 | `POST /api/v1/downloads` | JSON object with the `url`, `kind`, and `format_id` strings, and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
-| `GET /api/v1/downloads` | | `200`, with the `downloads` of the user, the most recent first |
+| `GET /api/v1/downloads` | Optional query parameters: `status` (one or more statuses, repeated or separated by commas), `limit` (at least 1; default: no limit), and `offset` (default: 0) | `200`, with the `downloads` of the user in the statuses, the most recent first, their `total` number, and the `limit` (`null` if none) and the `offset` of the request; `400` if a query parameter is not valid |
 | `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
+| `GET /api/v1/downloads/{id}/file` | Optional `Range` header, to get a part of the file | `200` with the file, as an attachment with its name, or `206` with the part; `404` if the download does not exist or it is the one of another user; `409` if the download is not `completed`; `410` if the file was deleted |
 
 - All the endpoints but `POST /api/v1/auth` require the `Authorization: Bearer <token>` header,
-  and answer `401` without a valid token.
+  and answer `401` without a valid token. Only `GET /api/v1/downloads/{id}/file` accepts,
+  without that header, the session cookie of the Web application
+  (see [Authentication](#authentication)).
 - A format has the `id` to ask for its download, a `label` describing it, and the single values:
   `ext`, `resolution`, `fps`, `video_codec`, `audio_codec`, `bitrate_kbps`, `sample_rate_hz`,
   `size_bytes`, `has_audio`, and `note`. The unknown values are `null` or empty.
 - A download has `id`, `url`, `kind`, `format_id`, `title`, `file_name`, `retain`, `status`,
   `error`, and the `created_at`, `completed_at`, and `expires_at` times,
   in seconds since the epoch (see [Downloads](#downloads)).
-  The file itself cannot be fetched through the API yet.
+  The file of a `completed` download is served by `GET /api/v1/downloads/{id}/file`.
 - The errors are JSON objects too, e.g. `{"error": "Invalid username or password."}`.
   A `401` for a missing or invalid token has the `WWW-Authenticate: Bearer` header.
-- All the responses have the `Cache-Control: no-store` header.
+- All the responses have the `Cache-Control: no-store` header, the files included.
 - New endpoints go in `src/yudo/api.py`: the ones that need an authenticated user
   call `require_user(request)` first, which returns the username or raises the `401` error.
 
@@ -314,7 +340,7 @@ yudo/
 │       ├── cli.py                          # the yudo-admin command line tool
 │       ├── db.py                           # access to the SQLite DB
 │       ├── downloads.py                    # downloads: records, execution, deletion
-│       ├── pages.py                        # pages and components (login dialog, forms)
+│       ├── pages.py                        # pages and components (login dialog, forms, history)
 │       ├── state.py                        # state and event handlers
 │       └── ytdlp.py                        # formats and downloads, with yt-dlp
 ├── tests/

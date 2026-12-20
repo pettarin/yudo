@@ -8,13 +8,14 @@ from typing import Literal
 
 import reflex as rx
 
-from yudo import state, ytdlp
-from yudo.state import AuthState, DownloadState
+from yudo import downloads, state, ytdlp
+from yudo.state import AuthState, DownloadState, HistoryState
 
 APP_NAME = "yudo"
 DIALOG_WIDTH = "22em"
 FILE_NAME_INPUT_ID = "file-name"
 FORMATS_MAX_HEIGHT = "22em"
+HISTORY_TITLE = "History"
 PAGE_WIDTH = "46em"
 PASSWORD_INPUT_ID = "password"
 URL_INPUT_ID = "url"
@@ -60,6 +61,37 @@ def _field(label: str, control_id: str, control: rx.Component) -> rx.Component:
         control,
         spacing="1",
         width="100%",
+    )
+
+
+def _local_time(timestamp: rx.Var[int | None]) -> rx.Var[str]:
+    """Format a time in the time zone and in the language of the browser.
+
+    Args:
+        timestamp: The time, in seconds since the epoch.
+
+    Returns:
+        The date and the time, as the browser writes them.
+    """
+    return rx.Var(
+        f"new Date({timestamp!s} * 1000).toLocaleString()",
+        _var_data=timestamp._get_all_var_data(),
+    ).to(str)
+
+
+def _page(view: rx.Component) -> rx.Component:
+    """Create a page: the login dialog, until the user is authenticated.
+
+    Args:
+        view: What the page shows to an authenticated user.
+
+    Returns:
+        The page.
+    """
+    return rx.cond(
+        AuthState.is_hydrated,
+        rx.cond(AuthState.is_authenticated, view, login_dialog()),
+        rx.center(rx.spinner(size="3"), min_height="100vh"),
     )
 
 
@@ -167,8 +199,12 @@ def download_form() -> rx.Component:
     )
 
 
-def header() -> rx.Component:
-    """Create the header of the view shown to an authenticated user.
+def header(nav_label: str, nav_route: str) -> rx.Component:
+    """Create the header of a view shown to an authenticated user.
+
+    Args:
+        nav_label: The label of the button that opens the other view.
+        nav_route: The route of the other view.
 
     Returns:
         The header.
@@ -177,11 +213,148 @@ def header() -> rx.Component:
         rx.heading(APP_NAME, size="7"),
         rx.spacer(),
         rx.text("Signed in as ", rx.text.strong(AuthState.username), size="2"),
+        rx.button(nav_label, on_click=rx.redirect(nav_route), variant="soft"),
         rx.button("Sign out", on_click=AuthState.logout, variant="soft"),
         align="center",
         spacing="4",
         width="100%",
     )
+
+
+def history() -> rx.Component:
+    """Create the view of the downloads of the user, the most recent first.
+
+    Returns:
+        The view, which loads the downloads when it is shown.
+    """
+    return rx.center(
+        rx.vstack(
+            header("New download", state.HOME_ROUTE),
+            rx.heading(HISTORY_TITLE, as_="h2", size="5"),
+            rx.cond(
+                HistoryState.has_entries,
+                rx.vstack(
+                    rx.foreach(HistoryState.entries, history_item),
+                    spacing="3",
+                    width="100%",
+                ),
+                rx.text("No downloads yet.", color_scheme="gray"),
+            ),
+            rx.cond(
+                HistoryState.has_previous_page | HistoryState.has_next_page,
+                rx.flex(
+                    rx.button(
+                        "Newer",
+                        disabled=~HistoryState.has_previous_page,
+                        on_click=HistoryState.previous_page,
+                        variant="soft",
+                    ),
+                    rx.text(HistoryState.page_label, color_scheme="gray", size="2"),
+                    rx.button(
+                        "Older",
+                        disabled=~HistoryState.has_next_page,
+                        on_click=HistoryState.next_page,
+                        variant="soft",
+                    ),
+                    align="center",
+                    justify="between",
+                    width="100%",
+                ),
+            ),
+            max_width=PAGE_WIDTH,
+            on_mount=HistoryState.load,
+            padding="4",
+            spacing="5",
+            width="100%",
+        ),
+    )
+
+
+def history_item(download: rx.vars.ObjectVar[downloads.Download]) -> rx.Component:
+    """Create the card of a download of the history.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The card, with the video, the status of the download, and its details.
+    """
+    return rx.card(
+        rx.vstack(
+            rx.flex(
+                rx.link(
+                    rx.cond(download.title != "", download.title, download.url),
+                    href=download.url,
+                    is_external=True,
+                    overflow_wrap="anywhere",
+                    weight="medium",
+                ),
+                rx.spacer(),
+                status_badge(download.status),
+                align="start",
+                spacing="3",
+                width="100%",
+            ),
+            rx.text(
+                rx.cond(download.kind == ytdlp.KIND_AUDIO, "Audio only", "Video"),
+                rx.cond(download.file_name != "", rx.fragment(" · ", download.file_name)),
+                " · Requested ",
+                _local_time(download.created_at),
+                color_scheme="gray",
+                overflow_wrap="anywhere",
+                size="2",
+            ),
+            rx.match(
+                download.status,
+                (
+                    downloads.STATUS_COMPLETED,
+                    rx.flex(
+                        rx.text(
+                            rx.cond(
+                                download.retain,
+                                "The file is retained",
+                                rx.fragment(
+                                    "The file is deleted ", _local_time(download.expires_at)
+                                ),
+                            ),
+                            size="2",
+                        ),
+                        rx.spacer(),
+                        rx.button(
+                            "Download",
+                            on_click=HistoryState.download_file(download.id),
+                            size="1",
+                            variant="soft",
+                        ),
+                        align="center",
+                        spacing="3",
+                        width="100%",
+                    ),
+                ),
+                (
+                    downloads.STATUS_EXPIRED,
+                    rx.text("The file was deleted", color_scheme="gray", size="2"),
+                ),
+                (
+                    downloads.STATUS_FAILED,
+                    rx.text(download.error, color_scheme="red", role="alert", size="2"),
+                ),
+                rx.fragment(),
+            ),
+            spacing="2",
+            width="100%",
+        ),
+        width="100%",
+    )
+
+
+def history_page() -> rx.Component:
+    """Create the page of the history: the login dialog, until the user is authenticated.
+
+    Returns:
+        The page.
+    """
+    return _page(history())
 
 
 def home() -> rx.Component:
@@ -192,7 +365,7 @@ def home() -> rx.Component:
     """
     return rx.center(
         rx.vstack(
-            header(),
+            header(HISTORY_TITLE, state.HISTORY_ROUTE),
             analysis_form(),
             rx.cond(DownloadState.has_formats, download_form()),
             max_width=PAGE_WIDTH,
@@ -209,11 +382,7 @@ def index() -> rx.Component:
     Returns:
         The page.
     """
-    return rx.cond(
-        AuthState.is_hydrated,
-        rx.cond(AuthState.is_authenticated, home(), login_dialog()),
-        rx.center(rx.spinner(size="3"), min_height="100vh"),
-    )
+    return _page(home())
 
 
 def login_dialog() -> rx.Component:
@@ -273,4 +442,26 @@ def login_dialog() -> rx.Component:
             max_width="90vw",
         ),
         min_height="100vh",
+    )
+
+
+def status_badge(status: rx.Var[str]) -> rx.Component:
+    """Create the badge that tells the status of a download.
+
+    Args:
+        status: The status of the download.
+
+    Returns:
+        The badge.
+    """
+    return rx.match(
+        status,
+        (downloads.STATUS_COMPLETED, rx.badge("Completed", color_scheme="green")),
+        (
+            downloads.STATUS_DOWNLOADING,
+            rx.badge(rx.spinner(size="1"), "Downloading", color_scheme="blue"),
+        ),
+        (downloads.STATUS_FAILED, rx.badge("Failed", color_scheme="red")),
+        (downloads.STATUS_QUEUED, rx.badge("Queued", color_scheme="gray")),
+        rx.badge("Expired", color_scheme="gray", variant="outline"),
     )

@@ -10,6 +10,7 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ DOWNLOADS_DIR_DEFAULT = "downloads"
 DOWNLOADS_DIR_ENV_VAR = "YUDO_DOWNLOADS_DIR"
 INTERRUPTED_ERROR = "The download was interrupted by a restart of the application."
 MAX_CONCURRENT_DOWNLOADS = 2
+# the largest integer that SQLite stores
+MAX_INTEGER = 2**63 - 1
 RETENTION_SECONDS = 60 * 60
 SELECT_DOWNLOADS = (
     "SELECT downloads.completed_at, downloads.created_at, downloads.error, downloads.expires_at, "
@@ -34,6 +37,9 @@ STATUS_EXPIRED = "expired"
 STATUS_FAILED = "failed"
 STATUS_QUEUED = "queued"
 UNEXPECTED_ERROR = "The download failed for an unexpected error."
+VALID_STATUSES = frozenset(
+    {STATUS_COMPLETED, STATUS_DOWNLOADING, STATUS_EXPIRED, STATUS_FAILED, STATUS_QUEUED}
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +128,53 @@ def _run_in_slot(download_id: int) -> None:
     """
     with _slots:
         run(download_id)
+
+
+def _where(username: str, statuses: Collection[str] | None) -> tuple[str, list[Any]]:
+    """Build the condition that selects the downloads of a user.
+
+    Args:
+        username: The user.
+        statuses: The statuses of the downloads to select, or None (or empty) for all.
+
+    Returns:
+        The ``WHERE`` clause, to append to ``SELECT_DOWNLOADS``, and its parameters.
+
+    Raises:
+        ValueError: If a status is not valid.
+    """
+    selected = sorted(set(statuses or ()))
+    for status in selected:
+        if status not in VALID_STATUSES:
+            msg = f"Unknown status: {status!r} (valid: {', '.join(sorted(VALID_STATUSES))})"
+            raise ValueError(msg)
+    condition = "WHERE users.username = ? "
+    if selected:
+        condition += f"AND downloads.status IN ({', '.join('?' * len(selected))}) "
+    return condition, [username, *selected]
+
+
+def count_for_user(username: str, *, statuses: Collection[str] | None = None) -> int:
+    """Count the downloads of a user.
+
+    Args:
+        username: The user.
+        statuses: The statuses of the downloads to count, or None (or empty) for all.
+
+    Returns:
+        The number of downloads.
+
+    Raises:
+        ValueError: If a status is not valid.
+    """
+    condition, parameters = _where(username, statuses)
+    with db.connect() as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM downloads JOIN users ON users.id = downloads.user_id "
+            + condition,
+            parameters,
+        ).fetchone()
+    return int(row[0])
 
 
 def create(
@@ -259,19 +312,51 @@ def get_downloads_dir() -> Path:
     return Path(os.environ.get(DOWNLOADS_DIR_ENV_VAR) or DOWNLOADS_DIR_DEFAULT)
 
 
-def list_for_user(username: str) -> list[Download]:
+def get_file_path(download: Download) -> Path:
+    """Get the path of the file of a completed download.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The path of the file, in the directory of the download:
+        the file does not exist if it was deleted.
+    """
+    return get_download_dir(download.id) / Path(download.file_name).name
+
+
+def list_for_user(
+    username: str,
+    *,
+    statuses: Collection[str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[Download]:
     """List the downloads of a user.
 
     Args:
         username: The user.
+        statuses: The statuses of the downloads to list, or None (or empty) for all.
+        limit: The maximum number of downloads to list, or None for no maximum.
+        offset: The number of downloads to skip, from the most recent.
 
     Returns:
         The downloads, the most recent first.
+
+    Raises:
+        ValueError: If a status, the limit, or the offset is not valid.
     """
+    if limit is not None and not 1 <= limit <= MAX_INTEGER:
+        msg = f"Invalid limit: {limit} (it must be at least 1)"
+        raise ValueError(msg)
+    if not 0 <= offset <= MAX_INTEGER:
+        msg = f"Invalid offset: {offset} (it cannot be negative)"
+        raise ValueError(msg)
+    condition, parameters = _where(username, statuses)
     with db.connect() as connection:
         rows = connection.execute(
-            SELECT_DOWNLOADS + "WHERE users.username = ? ORDER BY downloads.id DESC",
-            (username,),
+            SELECT_DOWNLOADS + condition + "ORDER BY downloads.id DESC LIMIT ? OFFSET ?",
+            (*parameters, -1 if limit is None else limit, offset),
         ).fetchall()
     return [_from_row(row) for row in rows]
 

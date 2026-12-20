@@ -6,13 +6,16 @@
 
 import asyncio
 import dataclasses
+import mimetypes
+import os
+import stat
 from typing import Any
 
 from starlette.applications import Starlette
 from starlette.endpoints import HTTPEndpoint
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from yudo import auth, downloads, ytdlp
@@ -22,6 +25,8 @@ AUTH_PATH = "/auth"
 BEARER_SCHEME = "Bearer"
 DOWNLOADS_PATH = "/downloads"
 DOWNLOAD_PATH = DOWNLOADS_PATH + "/{download_id:int}"
+FILE_GONE_ERROR = "The file of the download was deleted."
+FILE_PATH = DOWNLOAD_PATH + "/file"
 FORMATS_PATH = "/formats"
 INTERNAL_ERROR = "Internal Server Error"
 INVALID_BODY_ERROR = 'The body must be a JSON object with the "username" and "password" strings.'
@@ -31,8 +36,14 @@ INVALID_DOWNLOAD_ERROR = (
     'and optionally the "file_name" string and the "retain" boolean.'
 )
 INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" and "kind" strings.'
+INVALID_PAGINATION_ERROR = 'The "limit" and "offset" query parameters must be integers.'
 INVALID_TOKEN_ERROR = "Missing, invalid, or expired token."
+LIMIT_PARAM = "limit"
+NO_FILE_ERROR = 'The download has no file: its status is "{status}".'
 NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+OCTET_STREAM = "application/octet-stream"
+OFFSET_PARAM = "offset"
+STATUS_PARAM = "status"
 UNKNOWN_DOWNLOAD_ERROR = "Unknown download."
 
 
@@ -111,6 +122,54 @@ class DownloadEndpoint(HTTPEndpoint):
         return JSONResponse(_download_json(download), headers=NO_STORE_HEADERS)
 
 
+class DownloadFileEndpoint(HTTPEndpoint):
+    """The file of a download of the authenticated user."""
+
+    async def get(self, request: Request) -> FileResponse:
+        """Get the file of a completed download, as an attachment.
+
+        A browser cannot add the token to the request of a file to save,
+        so the session cookie of the Web application is accepted too.
+
+        Args:
+            request: The request, with the identifier of the download in its path,
+                and optionally the ``Range`` header to get a part of the file.
+
+        Returns:
+            The file, or the requested part of it.
+
+        Raises:
+            HTTPException: With status 401 if neither the token nor the cookie is valid,
+                404 if the download does not exist or it is the one of another user,
+                409 if the download did not complete, or 410 if its file was deleted.
+        """
+        username = require_user(request, allow_cookie=True)
+        download = downloads.get(username, request.path_params["download_id"])
+        if download is None:
+            raise HTTPException(status_code=404, detail=UNKNOWN_DOWNLOAD_ERROR)
+        if download.status == downloads.STATUS_EXPIRED:
+            raise HTTPException(status_code=410, detail=FILE_GONE_ERROR)
+        if download.status != downloads.STATUS_COMPLETED:
+            raise HTTPException(
+                status_code=409, detail=NO_FILE_ERROR.format(status=download.status)
+            )
+        path = downloads.get_file_path(download)
+        try:
+            # the disk can be slow: do not block the other requests meanwhile
+            stat_result = await asyncio.to_thread(os.stat, path)
+        except OSError as err:
+            raise HTTPException(status_code=410, detail=FILE_GONE_ERROR) from err
+        if not stat.S_ISREG(stat_result.st_mode):
+            raise HTTPException(status_code=410, detail=FILE_GONE_ERROR)
+        return FileResponse(
+            path,
+            filename=path.name,
+            headers=NO_STORE_HEADERS,
+            media_type=mimetypes.guess_type(path.name)[0] or OCTET_STREAM,
+            stat_result=stat_result,
+        )
+
+
 class DownloadsEndpoint(HTTPEndpoint):
     """The downloads of the authenticated user."""
 
@@ -118,20 +177,41 @@ class DownloadsEndpoint(HTTPEndpoint):
         """List the downloads of the user.
 
         Args:
-            request: The request.
+            request: The request, optionally with the query parameters ``status``
+                (one or more statuses, repeated or separated by commas),
+                ``limit`` (the maximum number of downloads),
+                and ``offset`` (the number of downloads to skip).
 
         Returns:
-            The downloads, the most recent first.
+            The downloads, the most recent first, the limit and the offset they
+            were listed with, and the total number of downloads in the statuses.
 
         Raises:
-            HTTPException: With status 401, if the token is not valid.
+            HTTPException: With status 400 if a query parameter is not valid,
+                or 401 if the token is not valid.
         """
+        username = require_user(request)
+        statuses = [
+            status.strip()
+            for value in request.query_params.getlist(STATUS_PARAM)
+            for status in value.split(",")
+            if status.strip()
+        ]
+        limit = _get_int_param(request, LIMIT_PARAM)
+        offset = _get_int_param(request, OFFSET_PARAM) or 0
+        try:
+            listed = downloads.list_for_user(
+                username, statuses=statuses, limit=limit, offset=offset
+            )
+            total = downloads.count_for_user(username, statuses=statuses)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
         return JSONResponse(
             {
-                "downloads": [
-                    _download_json(download)
-                    for download in downloads.list_for_user(require_user(request))
-                ]
+                "downloads": [_download_json(download) for download in listed],
+                "limit": limit,
+                "offset": offset,
+                "total": total,
             },
             headers=NO_STORE_HEADERS,
         )
@@ -264,6 +344,28 @@ def _get_bearer_token(request: Request) -> str:
     return token
 
 
+def _get_int_param(request: Request, name: str) -> int | None:
+    """Get the integer value of a query parameter of a request.
+
+    Args:
+        request: The request.
+        name: The name of the query parameter.
+
+    Returns:
+        The value, or None if the request does not have the query parameter.
+
+    Raises:
+        HTTPException: With status 400, if the value is not an integer.
+    """
+    value = request.query_params.get(name)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=INVALID_PAGINATION_ERROR) from err
+
+
 async def _get_json_object(request: Request, error: str) -> dict[str, Any]:
     """Get the JSON object in the body of a request.
 
@@ -299,13 +401,29 @@ def _unauthorized() -> HTTPException:
     )
 
 
-def require_user(request: Request) -> str:
+def get_file_route(download_id: int) -> str:
+    """Get the path of the URL that serves the file of a download.
+
+    Args:
+        download_id: The identifier of the download.
+
+    Returns:
+        The path, from the root of the backend.
+    """
+    return f"{API_PREFIX}{DOWNLOADS_PATH}/{download_id}/file"
+
+
+def require_user(request: Request, *, allow_cookie: bool = False) -> str:
     """Get the user that a request is authenticated as.
 
     Every endpoint that needs an authenticated user must call it first.
 
     Args:
         request: The request, with the token in the ``Authorization`` header.
+        allow_cookie: Whether a request without the ``Authorization`` header
+            can carry the token in the session cookie of the Web application.
+            Only for the requests that change nothing, and that a browser
+            sends by itself: the cookie is sent without the user asking for it.
 
     Returns:
         The username.
@@ -313,7 +431,11 @@ def require_user(request: Request) -> str:
     Raises:
         HTTPException: With status 401, if the token is missing, unknown, or expired.
     """
-    username = auth.get_session_username(_get_bearer_token(request))
+    if allow_cookie and "Authorization" not in request.headers:
+        token = request.cookies.get(auth.SESSION_COOKIE_NAME, "")
+    else:
+        token = _get_bearer_token(request)
+    username = auth.get_session_username(token)
     if username is None:
         raise _unauthorized()
     return username
@@ -334,6 +456,7 @@ api = Starlette(
                     Route(AUTH_PATH, AuthEndpoint),
                     Route(DOWNLOAD_PATH, DownloadEndpoint),
                     Route(DOWNLOADS_PATH, DownloadsEndpoint),
+                    Route(FILE_PATH, DownloadFileEndpoint),
                     Route(FORMATS_PATH, FormatsEndpoint),
                 ],
             ),

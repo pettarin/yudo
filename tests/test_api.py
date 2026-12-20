@@ -15,6 +15,7 @@ from yudo import api, auth, db, downloads, ytdlp
 AUTH_URL = api.API_PREFIX + api.AUTH_PATH
 DOWNLOADS_URL = api.API_PREFIX + api.DOWNLOADS_PATH
 DOWNLOAD_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO, "format_id": "18"}
+FILE_CONTENT = b"media"
 FORMATS_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
 FORMATS_URL = api.API_PREFIX + api.FORMATS_PATH
 NO_STORE = "no-store"
@@ -50,6 +51,20 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _complete(username: str, file_name: str = "zoo.mp4") -> downloads.Download:
+    """Create a completed download of a user, with its file."""
+    download = downloads.create(username, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    directory = downloads.get_download_dir(download.id)
+    directory.mkdir(parents=True)
+    (directory / file_name).write_bytes(FILE_CONTENT)
+    _set_download(download.id, downloads.STATUS_COMPLETED, file_name)
+    return download
+
+
+def _cookie(token: str) -> dict[str, str]:
+    return {"Cookie": f"{auth.SESSION_COOKIE_NAME}={token}"}
+
+
 def _expire_sessions() -> None:
     with db.connect() as connection:
         connection.execute("UPDATE sessions SET expires_at = 0")
@@ -62,6 +77,14 @@ def _request(headers: dict[str, str]) -> Request:
             "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
         }
     )
+
+
+def _set_download(download_id: int, status: str, file_name: str = "") -> None:
+    with db.connect() as connection:
+        connection.execute(
+            "UPDATE downloads SET status = ?, file_name = ? WHERE id = ?",
+            (status, file_name, download_id),
+        )
 
 
 def test_api_leaves_the_other_paths_to_the_web_application(client):
@@ -311,7 +334,7 @@ def test_get_download_does_not_return_the_download_of_another_user(client, heade
     assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
 
 
-@pytest.mark.parametrize("download_id", ["abc", "1.5", "-1", "1/file"])
+@pytest.mark.parametrize("download_id", ["abc", "1.5", "-1", "1/files"])
 def test_get_download_rejects_an_invalid_identifier(client, headers, user, download_id):
     downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
     response = client.get(f"{DOWNLOADS_URL}/{download_id}", headers=headers)
@@ -345,6 +368,190 @@ def test_get_download_returns_the_status_of_the_download(client, headers, user, 
     assert body["expires_at"] == body["completed_at"] + downloads.RETENTION_SECONDS
 
 
+def test_get_file_accepts_the_session_cookie(client, user):
+    download = _complete(user)
+    response = client.get(
+        api.get_file_route(download.id), headers=_cookie(auth.create_session(user))
+    )
+    assert response.status_code == 200
+    assert response.content == FILE_CONTENT
+
+
+def test_get_file_does_not_return_a_file_that_was_deleted(client, headers, user):
+    download = _complete(user)
+    (downloads.get_download_dir(download.id) / "zoo.mp4").unlink()
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 410
+    assert response.json() == {"error": api.FILE_GONE_ERROR}
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+def test_get_file_does_not_return_the_directory_of_the_download(client, headers, user):
+    download = _complete(user)
+    _set_download(download.id, downloads.STATUS_COMPLETED, "")
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 410
+    assert response.json() == {"error": api.FILE_GONE_ERROR}
+
+
+def test_get_file_does_not_return_the_file_of_a_missing_download(client, headers):
+    response = client.get(api.get_file_route(42), headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+
+
+def test_get_file_does_not_return_the_file_of_an_expired_download(client, headers, user):
+    download = _complete(user)
+    _set_download(download.id, downloads.STATUS_EXPIRED, "zoo.mp4")
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 410
+    assert response.json() == {"error": api.FILE_GONE_ERROR}
+
+
+@pytest.mark.parametrize("authenticate", [_bearer, _cookie])
+def test_get_file_does_not_return_the_file_of_another_user(client, user, other_user, authenticate):
+    download = _complete(other_user)
+    response = client.get(
+        api.get_file_route(download.id), headers=authenticate(auth.create_session(user))
+    )
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+
+
+@pytest.mark.parametrize(
+    "status",
+    [downloads.STATUS_DOWNLOADING, downloads.STATUS_FAILED, downloads.STATUS_QUEUED],
+)
+def test_get_file_does_not_return_the_file_of_an_unfinished_download(client, headers, user, status):
+    download = _complete(user)
+    _set_download(download.id, status, "zoo.mp4")
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 409
+    assert response.json() == {"error": f'The download has no file: its status is "{status}".'}
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+@pytest.mark.parametrize(
+    ("file_name", "media_type"),
+    [
+        ("zoo.mp4", "video/mp4"),
+        ("zoo.mp3", "audio/mpeg"),
+        ("zoo.unknown-extension", api.OCTET_STREAM),
+    ],
+)
+def test_get_file_guesses_the_media_type_from_the_name(
+    client, headers, user, file_name, media_type
+):
+    download = _complete(user, file_name)
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == media_type
+
+
+def test_get_file_prefers_the_token_to_the_session_cookie(client, user):
+    download = _complete(user)
+    response = client.get(
+        api.get_file_route(download.id),
+        headers=_bearer("unknown") | _cookie(auth.create_session(user)),
+    )
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+
+
+@pytest.mark.parametrize("authenticate", [_bearer, _cookie])
+def test_get_file_rejects_an_expired_session(client, user, authenticate):
+    download = _complete(user)
+    token = auth.create_session(user)
+    _expire_sessions()
+    response = client.get(api.get_file_route(download.id), headers=authenticate(token))
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+
+
+@pytest.mark.parametrize("headers", [{}, _cookie(""), _cookie("unknown"), {"Cookie": "other=1"}])
+def test_get_file_requires_a_token_or_the_session_cookie(client, user, headers):
+    download = _complete(user)
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+def test_get_file_returns_a_part_of_the_file(client, headers, user):
+    download = _complete(user)
+    response = client.get(api.get_file_route(download.id), headers=headers | {"Range": "bytes=1-3"})
+    assert response.status_code == 206
+    assert response.content == FILE_CONTENT[1:4]
+    assert response.headers["Content-Range"] == f"bytes 1-3/{len(FILE_CONTENT)}"
+
+
+@pytest.mark.parametrize(
+    ("file_name", "disposition"),
+    [
+        ("zoo.mp4", 'attachment; filename="zoo.mp4"'),
+        ("Me at the zoo.mp4", "attachment; filename*=utf-8''Me%20at%20the%20zoo.mp4"),
+        ("zoo è.mp4", "attachment; filename*=utf-8''zoo%20%C3%A8.mp4"),
+    ],
+)
+def test_get_file_returns_the_file_as_an_attachment(client, headers, user, file_name, disposition):
+    download = _complete(user, file_name)
+    response = client.get(api.get_file_route(download.id), headers=headers)
+    assert response.status_code == 200
+    assert response.content == FILE_CONTENT
+    assert response.headers["Accept-Ranges"] == "bytes"
+    assert response.headers["Cache-Control"] == NO_STORE
+    assert response.headers["Content-Disposition"] == disposition
+    assert response.headers["Content-Length"] == str(len(FILE_CONTENT))
+
+
+def test_get_file_route_is_the_path_of_the_file_of_a_download(client, headers, user):
+    assert api.get_file_route(7) == f"{DOWNLOADS_URL}/7/file"
+
+
+def test_list_downloads_lists_a_page_of_the_downloads(client, headers, user):
+    first, second, third = (
+        downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18").id for _ in range(3)
+    )
+    for params, ids, limit, offset in (
+        ({"limit": "2"}, [third, second], 2, 0),
+        ({"limit": "2", "offset": "2"}, [first], 2, 2),
+        ({"limit": "2", "offset": "4"}, [], 2, 4),
+        ({"offset": "1"}, [second, first], None, 1),
+    ):
+        response = client.get(DOWNLOADS_URL, headers=headers, params=params)
+        assert response.status_code == 200
+        body = response.json()
+        assert [download["id"] for download in body["downloads"]] == ids
+        assert body["limit"] == limit
+        assert body["offset"] == offset
+        assert body["total"] == 3
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "status=failed,completed",
+        "status=failed&status=completed",
+        "status=%20failed%20,,completed,failed",
+    ],
+)
+def test_list_downloads_lists_the_downloads_in_the_statuses(client, headers, user, query):
+    failed, _, completed = (
+        downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18").id for _ in range(3)
+    )
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = 'failed' WHERE id = ?", (failed,))
+        connection.execute("UPDATE downloads SET status = 'completed' WHERE id = ?", (completed,))
+    response = client.get(f"{DOWNLOADS_URL}?{query}&limit=1", headers=headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert [download["id"] for download in body["downloads"]] == [completed]
+    assert body["total"] == 2
+    response = client.get(f"{DOWNLOADS_URL}?status=", headers=headers)
+    assert response.json()["total"] == 3
+
+
 def test_list_downloads_lists_the_downloads_of_the_user(client, headers, user, other_user):
     first = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
     downloads.create(other_user, TEST_URL, ytdlp.KIND_VIDEO, "18")
@@ -352,12 +559,45 @@ def test_list_downloads_lists_the_downloads_of_the_user(client, headers, user, o
     response = client.get(DOWNLOADS_URL, headers=headers)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == NO_STORE
-    assert [download["id"] for download in response.json()["downloads"]] == [last.id, first.id]
-    assert all("username" not in download for download in response.json()["downloads"])
+    body = response.json()
+    assert [download["id"] for download in body["downloads"]] == [last.id, first.id]
+    assert all("username" not in download for download in body["downloads"])
+    assert body["limit"] is None
+    assert body["offset"] == 0
+    assert body["total"] == 2
 
 
-def test_list_downloads_requires_a_token(client, user):
-    response = client.get(DOWNLOADS_URL)
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ("limit=", api.INVALID_PAGINATION_ERROR),
+        ("limit=ten", api.INVALID_PAGINATION_ERROR),
+        ("limit=1.5", api.INVALID_PAGINATION_ERROR),
+        ("offset=one", api.INVALID_PAGINATION_ERROR),
+        ("limit=0", "Invalid limit: 0 (it must be at least 1)"),
+        ("limit=-2", "Invalid limit: -2 (it must be at least 1)"),
+        (
+            "limit=99999999999999999999",
+            "Invalid limit: 99999999999999999999 (it must be at least 1)",
+        ),
+        ("offset=-1", "Invalid offset: -1 (it cannot be negative)"),
+        (
+            "status=done",
+            "Unknown status: 'done' (valid: completed, downloading, expired, failed, queued)",
+        ),
+    ],
+)
+def test_list_downloads_rejects_invalid_values(client, headers, user, query, message):
+    downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    response = client.get(f"{DOWNLOADS_URL}?{query}", headers=headers)
+    assert response.status_code == 400
+    assert response.json() == {"error": message}
+    assert response.headers["Cache-Control"] == NO_STORE
+
+
+@pytest.mark.parametrize("authenticate", [lambda token: {}, _cookie])
+def test_list_downloads_requires_a_token(client, user, authenticate):
+    response = client.get(DOWNLOADS_URL, headers=authenticate(auth.create_session(user)))
     assert response.status_code == 401
     assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
 
@@ -365,7 +605,7 @@ def test_list_downloads_requires_a_token(client, user):
 def test_list_downloads_without_downloads(client, headers):
     response = client.get(DOWNLOADS_URL, headers=headers)
     assert response.status_code == 200
-    assert response.json() == {"downloads": []}
+    assert response.json() == {"downloads": [], "limit": None, "offset": 0, "total": 0}
 
 
 def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):

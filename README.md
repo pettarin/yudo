@@ -14,7 +14,7 @@ and to download it, as a video file or as an audio-only file.
 
 > [!NOTE]
 > `yudo` is in the alpha stage:
-> the files can be downloaded to the server, but not yet fetched from it.
+> the files downloaded to the server can be fetched from it, but not yet deleted by the user.
 
 
 ## Features
@@ -28,16 +28,19 @@ and to download it, as a video file or as an audio-only file.
   a video format without audio gets the best audio track added
 - Automatic deletion of the downloaded files after about 1 hour,
   unless marked as "to be retained"
+- Download history, with the status of each download (queued, downloading,
+  completed, failed, or expired), refreshed while the page is open,
+  and a button to save the file of each completed download
 - REST API, beneath the Web application, to get a token, list the formats of a URL,
-  start a download, and check its status
+  start a download, check its status, list the downloads by status, one page at a time,
+  and fetch the downloaded files
   (see [Development](docs/DEVELOPMENT.md#rest-api))
 
 
 ## Planned Features
 
 - Conversion of the audio, e.g. to AAC/MP4, MP3, or OGG format
-- Download history, with the status of each download
-- Download or delete the retained files
+- Delete the retained files
 - Download the whole history and all the files
 - REST API endpoints for all of the above
 

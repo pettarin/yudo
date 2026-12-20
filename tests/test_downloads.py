@@ -58,6 +58,23 @@ def _write_file(download_id: int) -> Path:
     return path
 
 
+def test_count_for_user_counts_the_downloads_in_the_statuses(user, other_user):
+    failed = _create(user)
+    _create(user)
+    _create(other_user)
+    _set(failed.id, status=downloads.STATUS_FAILED)
+    assert downloads.count_for_user(user) == 2
+    assert downloads.count_for_user(user, statuses=[]) == 2
+    assert downloads.count_for_user(user, statuses=[downloads.STATUS_FAILED]) == 1
+    assert downloads.count_for_user(user, statuses=[downloads.STATUS_COMPLETED]) == 0
+    assert downloads.count_for_user("nobody") == 0
+
+
+def test_count_for_user_rejects_an_unknown_status(user):
+    with pytest.raises(ValueError, match="Unknown status: 'done'"):
+        downloads.count_for_user(user, statuses=[downloads.STATUS_FAILED, "done"])
+
+
 def test_create_does_not_retain_the_file_by_default(user):
     download = _create(user)
     assert download.file_name == ""
@@ -205,12 +222,62 @@ def test_get_downloads_dir_reads_the_environment_variable(downloads_dir):
     assert downloads.get_downloads_dir() == downloads_dir
 
 
+@pytest.mark.parametrize("file_name", ["zoo.mp4", "../zoo.mp4", "/etc/zoo.mp4"])
+def test_get_file_path_is_in_the_directory_of_the_download(user, file_name):
+    download = _create(user)
+    _set(download.id, status=downloads.STATUS_COMPLETED, file_name=file_name)
+    path = downloads.get_file_path(downloads.get(user, download.id))
+    assert path == downloads.get_download_dir(download.id) / "zoo.mp4"
+
+
+def test_list_for_user_lists_a_page_of_the_downloads(user):
+    first, second, third = (_create(user) for _ in range(3))
+    assert downloads.list_for_user(user, limit=2) == [third, second]
+    assert downloads.list_for_user(user, limit=2, offset=2) == [first]
+    assert downloads.list_for_user(user, limit=2, offset=4) == []
+    assert downloads.list_for_user(user, offset=1) == [second, first]
+    assert downloads.list_for_user(user, limit=downloads.MAX_INTEGER) == [third, second, first]
+
+
+def test_list_for_user_lists_the_downloads_in_the_statuses(user):
+    failed, queued, completed = (_create(user) for _ in range(3))
+    _set(failed.id, status=downloads.STATUS_FAILED)
+    _set(completed.id, status=downloads.STATUS_COMPLETED)
+    statuses = [downloads.STATUS_FAILED, downloads.STATUS_COMPLETED, downloads.STATUS_FAILED]
+    assert [download.id for download in downloads.list_for_user(user, statuses=statuses)] == [
+        completed.id,
+        failed.id,
+    ]
+    assert downloads.list_for_user(user, statuses=[downloads.STATUS_QUEUED]) == [queued]
+    assert downloads.list_for_user(user, statuses=[downloads.STATUS_EXPIRED]) == []
+    assert len(downloads.list_for_user(user, statuses=[])) == 3
+    assert len(downloads.list_for_user(user, statuses=statuses, limit=1, offset=1)) == 1
+
+
 def test_list_for_user_lists_the_downloads_of_the_user_from_the_most_recent(user, other_user):
     first = _create(user)
     _create(other_user)
     last = _create(user)
     assert downloads.list_for_user(user) == [last, first]
     assert downloads.list_for_user("nobody") == []
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"limit": 0}, "Invalid limit: 0"),
+        ({"limit": -1}, "Invalid limit: -1"),
+        ({"limit": 2**63}, "Invalid limit"),
+        ({"offset": -1}, "Invalid offset: -1"),
+        ({"offset": 2**63}, "Invalid offset"),
+        ({"statuses": ["done"]}, "Unknown status: 'done'"),
+        ({"statuses": "queued"}, "Unknown status"),
+    ],
+)
+def test_list_for_user_rejects_invalid_values(user, arguments, message):
+    _create(user)
+    with pytest.raises(ValueError, match=message):
+        downloads.list_for_user(user, **arguments)
 
 
 def test_run_completes_the_download(user, mocker):

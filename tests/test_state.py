@@ -5,10 +5,11 @@
 """
 
 import pytest
+from reflex.istate.data import RouterData
 
 from tests.conftest import TEST_PASSWORD, TEST_URL, TEST_USERNAME
-from yudo import auth, db, downloads, state, ytdlp
-from yudo.state import AuthState, DownloadState
+from yudo import api, auth, db, downloads, state, ytdlp
+from yudo.state import AuthState, DownloadState, HistoryState
 
 ANALYSIS = ytdlp.Analysis(
     duration_seconds=19,
@@ -34,6 +35,7 @@ ANALYSIS = ytdlp.Analysis(
     url=TEST_URL,
 )
 ANALYSIS_FORM = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
+BACKEND_URL = "http://localhost:8000/"
 
 
 @pytest.fixture
@@ -56,14 +58,53 @@ def download_state(auth_state, user, mocker) -> DownloadState:
     return download_state
 
 
+@pytest.fixture
+def history_state(auth_state, user) -> HistoryState:
+    """Create the state of a client that is authenticated, and shows the history."""
+    auth_state.session_token = auth.create_session(user)
+    auth_state.username = user
+    history_state = auth_state.substates[HistoryState.get_name()]
+    history_state.router = _router(state.HISTORY_ROUTE)
+    return history_state
+
+
 async def _analyze(download_state: DownloadState, form_data: dict[str, str]) -> list[bool]:
     """Run an analysis, and return whether it was shown as running at every update."""
     return [download_state.is_analyzing async for _ in download_state.analyze(form_data)]
 
 
+def _arguments(event) -> str:
+    """Get the values of the arguments of an event for the browser, as JavaScript code."""
+    return " ".join(str(value) for _, value in event.args)
+
+
+def _complete_download(username: str) -> downloads.Download:
+    """Create a completed download of a user."""
+    (download,) = _create_downloads(username, 1)
+    with db.connect() as connection:
+        connection.execute(
+            "UPDATE downloads SET status = ?, file_name = 'zoo.mp4' WHERE id = ?",
+            (downloads.STATUS_COMPLETED, download.id),
+        )
+    return download
+
+
+def _create_downloads(username: str, count: int) -> list[downloads.Download]:
+    """Create some downloads of a user, and return them from the most recent."""
+    created = [downloads.create(username, TEST_URL, ytdlp.KIND_VIDEO, "18") for _ in range(count)]
+    return created[::-1]
+
+
 def _expire_sessions() -> None:
     with db.connect() as connection:
         connection.execute("UPDATE sessions SET expires_at = 0")
+
+
+def _router(path: str, backend_url: str = BACKEND_URL) -> RouterData:
+    """Describe the page that a client shows, and how the client reaches the backend."""
+    return RouterData.from_router_data(
+        {"asPath": path, "backend_url": backend_url, "pathname": path}
+    )
 
 
 async def test_analyze_clears_the_previous_analysis(download_state, mocker):
@@ -171,6 +212,45 @@ def test_download_accepts_the_file_name_and_the_retention(download_state, user):
     assert download.retain is True
 
 
+def test_download_file_does_not_ask_for_a_file_that_was_deleted(history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = ?", (downloads.STATUS_EXPIRED,))
+    assert history_state.download_file(download.id) is None
+    assert history_state.entries[0].status == downloads.STATUS_EXPIRED
+
+
+def test_download_file_does_not_ask_for_the_file_of_another_user(history_state, user):
+    auth.create_user("other", "secret")
+    download = _complete_download("other")
+    assert history_state.download_file(download.id) is None
+    assert history_state.download_file(42) is None
+
+
+def test_download_file_makes_the_browser_ask_the_backend_for_the_file(history_state, user):
+    download = _complete_download(user)
+    event = history_state.download_file(download.id)
+    assert event.handler.fn.__qualname__ == "_download"
+    assert f'"http://localhost:8000{api.get_file_route(download.id)}"' in _arguments(event)
+
+
+def test_download_file_signs_out_when_the_session_expired(auth_state, history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    _expire_sessions()
+    assert history_state.download_file(download.id) is None
+    assert not auth_state.is_authenticated
+    assert history_state.entries == []
+
+
+def test_download_file_without_the_url_of_the_backend(history_state, user):
+    download = _complete_download(user)
+    history_state.router = _router(state.HISTORY_ROUTE, backend_url="")
+    event = history_state.download_file(download.id)
+    assert f'"{api.get_file_route(download.id)}"' in _arguments(event)
+
+
 def test_download_rejects_a_format_that_was_not_listed(download_state, user):
     for form_data in ({}, {"format": "140"}, {"format": "best"}):
         download_state.download(form_data)
@@ -213,6 +293,67 @@ def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
     assert download_state.confirmation == state.DOWNLOAD_STARTED + ANALYSIS.title
     assert download_state.download_error == ""
     assert download_state.has_formats
+
+
+def test_load_schedules_a_refresh(history_state, user):
+    script = _arguments(history_state.load())
+    assert len(history_state._poll_id) == 16
+    assert history_state._poll_id in script
+    assert "setTimeout" in script
+    assert str(state.HISTORY_REFRESH_SECONDS * 1000) in script
+    assert "history_state.refresh" in script
+
+
+def test_load_shows_the_most_recent_downloads(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.offset = state.HISTORY_PAGE_SIZE
+    assert history_state.load() is not None
+    assert history_state.entries == created[: state.HISTORY_PAGE_SIZE]
+    assert history_state.offset == 0
+    assert history_state.total == state.HISTORY_PAGE_SIZE + 1
+    assert history_state.has_entries
+    assert history_state.has_next_page
+    assert not history_state.has_previous_page
+    assert history_state.page_label == "1-20 of 21"
+
+
+def test_load_shows_the_downloads_of_the_user_only(history_state, user):
+    auth.create_user("other", "secret")
+    downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
+    (own,) = _create_downloads(user, 1)
+    history_state.load()
+    assert history_state.entries == [own]
+    assert history_state.total == 1
+
+
+def test_load_signs_out_when_the_session_expired(auth_state, download_state, history_state, user):
+    _create_downloads(user, 1)
+    history_state.load()
+    _expire_sessions()
+    assert history_state.load() is None
+    assert not auth_state.is_authenticated
+    assert auth_state.session_token == ""
+    assert history_state.entries == []
+    assert history_state.total == 0
+    assert history_state._poll_id == ""
+    assert not download_state.has_formats
+
+
+def test_load_stops_the_refreshes_scheduled_before(history_state, user):
+    history_state.load()
+    poll_id = history_state._poll_id
+    history_state.load()
+    assert history_state._poll_id != poll_id
+    assert history_state.refresh(poll_id) is None
+
+
+def test_load_without_downloads(history_state, user):
+    assert history_state.load() is not None
+    assert history_state.entries == []
+    assert history_state.total == 0
+    assert not history_state.has_entries
+    assert not history_state.has_next_page
+    assert not history_state.has_previous_page
 
 
 async def test_login_accepts_valid_credentials(auth_state, user):
@@ -265,13 +406,123 @@ def test_logout_forgets_the_analysis(auth_state, download_state):
     assert not download_state.has_formats
 
 
+def test_logout_forgets_the_history(auth_state, history_state, user):
+    _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.next_page()
+    poll_id = history_state._poll_id
+    auth_state.logout()
+    assert not auth_state.is_authenticated
+    assert history_state.entries == []
+    assert history_state.offset == 0
+    assert history_state.total == 0
+    assert history_state.refresh(poll_id) is None
+
+
 def test_logout_without_a_session(auth_state):
     auth_state.logout()
     assert not auth_state.is_authenticated
 
 
+def test_next_page_shows_the_older_downloads(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.next_page()
+    assert history_state.entries == created[state.HISTORY_PAGE_SIZE :]
+    assert history_state.offset == state.HISTORY_PAGE_SIZE
+    assert history_state.has_previous_page
+    assert not history_state.has_next_page
+    assert history_state.page_label == "21-21 of 21"
+
+
+def test_next_page_signs_out_when_the_session_expired(auth_state, history_state, user):
+    _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    _expire_sessions()
+    history_state.next_page()
+    assert not auth_state.is_authenticated
+    assert history_state.entries == []
+    assert history_state.offset == 0
+
+
+def test_next_page_stays_on_the_last_page(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE)
+    history_state.load()
+    history_state.next_page()
+    assert history_state.entries == created
+    assert history_state.offset == 0
+
+
+def test_previous_page_shows_the_more_recent_downloads(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.next_page()
+    history_state.previous_page()
+    assert history_state.entries == created[: state.HISTORY_PAGE_SIZE]
+    assert history_state.offset == 0
+
+
+def test_previous_page_stays_on_the_first_page(history_state, user):
+    created = _create_downloads(user, 2)
+    history_state.load()
+    history_state.previous_page()
+    assert history_state.entries == created
+    assert history_state.offset == 0
+
+
+@pytest.mark.parametrize("path", [state.HISTORY_ROUTE, state.HISTORY_ROUTE + "/"])
+def test_refresh_shows_the_changes_and_schedules_the_next_refresh(history_state, user, path):
+    (download,) = _create_downloads(user, 1)
+    history_state.load()
+    history_state.router = _router(path)
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = ?", (downloads.STATUS_DOWNLOADING,))
+    (added,) = _create_downloads(user, 1)
+    poll_id = history_state._poll_id
+    script = _arguments(history_state.refresh(poll_id))
+    assert history_state._poll_id == poll_id
+    assert poll_id in script
+    assert "history_state.refresh" in script
+    assert [entry.id for entry in history_state.entries] == [added.id, download.id]
+    assert history_state.entries[1].status == downloads.STATUS_DOWNLOADING
+    assert history_state.total == 2
+
+
+def test_refresh_shows_the_current_page(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.next_page()
+    assert history_state.refresh(history_state._poll_id) is not None
+    assert history_state.entries == created[state.HISTORY_PAGE_SIZE :]
+    assert history_state.offset == state.HISTORY_PAGE_SIZE
+
+
+def test_refresh_signs_out_when_the_session_expired(auth_state, history_state, user):
+    _create_downloads(user, 1)
+    history_state.load()
+    _expire_sessions()
+    assert history_state.refresh(history_state._poll_id) is None
+    assert not auth_state.is_authenticated
+    assert history_state.entries == []
+
+
+def test_refresh_stops_when_the_history_was_left(history_state, user):
+    history_state.load()
+    _create_downloads(user, 1)
+    history_state.router = _router(state.HOME_ROUTE)
+    assert history_state.refresh(history_state._poll_id) is None
+    assert history_state.entries == []
+
+
+def test_refresh_stops_when_the_history_was_opened_again(history_state, user):
+    history_state.load()
+    _create_downloads(user, 1)
+    assert history_state.refresh("0" * 16) is None
+    assert history_state.entries == []
+
+
 def test_session_cookie_options():
     cookie = AuthState.get_fields()["session_token"].default
-    assert cookie.name == state.SESSION_COOKIE_NAME
+    assert cookie.name == auth.SESSION_COOKIE_NAME
     assert cookie.max_age == auth.SESSION_TTL_SECONDS
     assert cookie.same_site == "strict"
