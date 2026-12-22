@@ -32,15 +32,37 @@ def _create(username: str, **kwargs) -> downloads.Download:
     return downloads.create(username, TEST_URL, ytdlp.KIND_VIDEO, "18", **kwargs)
 
 
-def _fake_download(title: str = "Me at the zoo", ext: str = "mp4"):
-    def download(url, kind, *options_and_directory):
-        *_, directory, file_name = options_and_directory
+def _fake_download(title: str = "Me at the zoo", ext: str = "mp4", progress=(), snapshots=None):
+    """Create what replaces a download of yt-dlp: it reports the progress, then writes a file.
+
+    After each progress, the download as the DB has it is appended to ``snapshots``, if given.
+    """
+
+    def download(url, kind, *options):
+        *_, directory, file_name, on_progress = options
         directory.mkdir(parents=True)
+        for reported in progress:
+            on_progress(reported)
+            if snapshots is not None:
+                snapshots.append(_get(int(directory.name)))
         path = directory / f"{file_name or title}.{ext}"
         path.write_bytes(b"media")
         return ytdlp.Downloaded(path=path, title=title)
 
     return download
+
+
+def _get(download_id: int) -> downloads.Download | None:
+    """Get a download, whoever its user is."""
+    with db.connect() as connection:
+        row = connection.execute(
+            downloads.SELECT_DOWNLOADS + "WHERE downloads.id = ?", (download_id,)
+        ).fetchone()
+    return None if row is None else downloads._from_row(row)
+
+
+def _progress(percent: int | None, speed: int | None = 1000, eta: int | None = 10):
+    return ytdlp.Progress(eta_seconds=eta, percent=percent, speed_bytes_per_second=speed)
 
 
 def _set(download_id: int, **values) -> None:
@@ -93,14 +115,19 @@ def test_create_queues_the_download(user):
         completed_at=None,
         created_at=download.created_at,
         error="",
+        eta_seconds=None,
         expires_at=None,
         file_name="song",
+        file_size=None,
         format="",
         format_id="140",
         id=1,
         kind=ytdlp.KIND_AUDIO,
+        progress_percent=None,
         quality="",
         retain=True,
+        speed_bytes_per_second=None,
+        started_at=None,
         status=downloads.STATUS_QUEUED,
         title="T",
         url=TEST_URL,
@@ -139,14 +166,19 @@ def test_create_quick_queues_the_download(user):
         completed_at=None,
         created_at=download.created_at,
         error="",
+        eta_seconds=None,
         expires_at=None,
         file_name="clip",
+        file_size=None,
         format="mp4",
         format_id="",
         id=1,
         kind=ytdlp.KIND_VIDEO,
+        progress_percent=None,
         quality="720p",
         retain=True,
+        speed_bytes_per_second=None,
+        started_at=None,
         status=downloads.STATUS_QUEUED,
         title="",
         url=TEST_URL,
@@ -208,6 +240,48 @@ def test_create_rejects_invalid_values(user, arguments):
     assert _count_downloads() == 0
 
 
+def test_delete_deletes_the_download_and_its_files(user):
+    download = _create(user)
+    kept = _create(user)
+    path = _write_file(download.id)
+    kept_path = _write_file(kept.id)
+    _set(download.id, status=downloads.STATUS_COMPLETED)
+    assert downloads.delete(user, download.id) is True
+    assert downloads.get(user, download.id) is None
+    assert not path.parent.exists()
+    assert downloads.list_for_user(user) == [kept]
+    assert kept_path.is_file()
+    # there is nothing left to delete
+    assert downloads.delete(user, download.id) is False
+
+
+def test_delete_does_not_delete_a_missing_download(user):
+    assert downloads.delete(user, 42) is False
+    assert downloads.delete("nobody", 42) is False
+
+
+def test_delete_does_not_delete_the_download_of_another_user(user, other_user):
+    download = _create(other_user)
+    path = _write_file(download.id)
+    assert downloads.delete(user, download.id) is False
+    assert downloads.get(other_user, download.id) == download
+    assert path.is_file()
+
+
+def test_delete_prevents_a_queued_download_from_running(user, mocker):
+    download_file = mocker.patch.object(ytdlp, "download")
+    download = _create(user)
+    assert downloads.delete(user, download.id) is True
+    downloads.run(download.id)
+    download_file.assert_not_called()
+    assert _count_downloads() == 0
+
+
+def test_delete_tolerates_missing_files(user):
+    download = _create(user)
+    assert downloads.delete(user, download.id) is True
+
+
 def test_delete_expired_deletes_the_files_and_keeps_the_download(user):
     download = _create(user)
     path = _write_file(download.id)
@@ -258,7 +332,13 @@ def test_fail_interrupted_fails_the_downloads_that_did_not_end(user):
     completed = _create(user)
     partial = _write_file(downloading.id)
     kept = _write_file(completed.id)
-    _set(downloading.id, status=downloads.STATUS_DOWNLOADING)
+    _set(
+        downloading.id,
+        status=downloads.STATUS_DOWNLOADING,
+        eta_seconds=10,
+        progress_percent=42,
+        speed_bytes_per_second=1000,
+    )
     _set(completed.id, status=downloads.STATUS_COMPLETED)
     assert downloads.fail_interrupted() == 2
     for download in (queued, downloading):
@@ -266,6 +346,10 @@ def test_fail_interrupted_fails_the_downloads_that_did_not_end(user):
         assert failed.status == downloads.STATUS_FAILED
         assert failed.error == downloads.INTERRUPTED_ERROR
         assert failed.completed_at is not None
+        # nothing is being downloaded anymore
+        assert failed.eta_seconds is None
+        assert failed.speed_bytes_per_second is None
+    assert downloads.get(user, downloading.id).progress_percent == 42
     assert not partial.parent.exists()
     assert kept.is_file()
     assert downloads.get(user, completed.id).status == downloads.STATUS_COMPLETED
@@ -363,13 +447,17 @@ def test_run_completes_the_download(user, mocker):
     before = int(time.time())
     downloads.run(download.id)
     directory = downloads.get_download_dir(download.id)
-    download_file.assert_called_once_with(TEST_URL, ytdlp.KIND_VIDEO, "18", directory, "zoo")
+    download_file.assert_called_once_with(
+        TEST_URL, ytdlp.KIND_VIDEO, "18", directory, "zoo", mocker.ANY
+    )
     completed = downloads.get(user, download.id)
     assert completed.status == downloads.STATUS_COMPLETED
     assert completed.error == ""
     assert completed.file_name == "zoo.mp4"
+    assert completed.file_size == len(b"media")
     assert completed.title == "Me at the zoo"
-    assert before <= completed.completed_at <= int(time.time())
+    assert before <= completed.started_at <= completed.completed_at <= int(time.time())
+    assert download.started_at is None
     assert completed.expires_at == completed.completed_at + downloads.RETENTION_SECONDS
     assert (directory / "zoo.mp4").read_bytes() == b"media"
 
@@ -386,7 +474,7 @@ def test_run_completes_the_quick_download(user, mocker):
     directory = downloads.get_download_dir(download.id)
     download_file.assert_not_called()
     download_quick.assert_called_once_with(
-        TEST_URL, ytdlp.KIND_AUDIO, "auto", "mp3", "128k", directory, "zoo"
+        TEST_URL, ytdlp.KIND_AUDIO, "auto", "mp3", "128k", directory, "zoo", mocker.ANY
     )
     completed = downloads.get(user, download.id)
     assert completed.status == downloads.STATUS_COMPLETED
@@ -501,9 +589,10 @@ def test_run_records_an_unexpected_error_without_its_details(user, mocker, caplo
 
 
 def test_run_records_the_error_of_yt_dlp(user, mocker):
-    def fail(url, kind, format_id, directory, file_name=""):
+    def fail(url, kind, format_id, directory, file_name, on_progress):
         directory.mkdir(parents=True)
         (directory / "video.mp4.part").write_bytes(b"partial")
+        on_progress(_progress(42))
         raise ytdlp.YtdlpError("Requested format is not available")
 
     mocker.patch.object(ytdlp, "download", side_effect=fail)
@@ -514,7 +603,65 @@ def test_run_records_the_error_of_yt_dlp(user, mocker):
     assert failed.error == "Requested format is not available"
     assert failed.completed_at is not None
     assert failed.expires_at is None
+    assert failed.file_size is None
+    # where the download stopped, but not how fast it was going
+    assert failed.progress_percent == 42
+    assert failed.eta_seconds is None
+    assert failed.speed_bytes_per_second is None
     assert not downloads.get_download_dir(download.id).exists()
+
+
+def test_run_records_the_progress_of_the_download(user, mocker):
+    snapshots = []
+    mocker.patch.object(time, "monotonic", side_effect=[100.0, 100.5, 101.0, 101.2])
+    mocker.patch.object(
+        ytdlp,
+        "download",
+        side_effect=_fake_download(
+            progress=[
+                _progress(10, speed=1000, eta=90),
+                # too soon after the previous one: not recorded
+                _progress(20, speed=2000, eta=80),
+                _progress(None, speed=None, eta=None),
+                # a complete file is always recorded
+                _progress(100, speed=None, eta=None),
+            ],
+            snapshots=snapshots,
+        ),
+    )
+    download = _create(user)
+    downloads.run(download.id)
+    assert [snapshot.status for snapshot in snapshots] == [downloads.STATUS_DOWNLOADING] * 4
+    assert [
+        (snapshot.progress_percent, snapshot.speed_bytes_per_second, snapshot.eta_seconds)
+        for snapshot in snapshots
+    ] == [(10, 1000, 90), (10, 1000, 90), (None, None, None), (100, None, None)]
+    completed = downloads.get(user, download.id)
+    assert completed.status == downloads.STATUS_COMPLETED
+    assert completed.progress_percent == 100
+    assert completed.eta_seconds is None
+    assert completed.speed_bytes_per_second is None
+
+
+def test_run_stops_a_download_deleted_while_it_runs(user, mocker, caplog):
+    def delete_then_report(url, kind, format_id, directory, file_name, on_progress):
+        directory.mkdir(parents=True)
+        (directory / "video.mp4.part").write_bytes(b"partial")
+        on_progress(_progress(10))
+        assert downloads.delete(user, int(directory.name)) is True
+        # yt-dlp goes on, until it reports the progress again
+        directory.mkdir(parents=True)
+        (directory / "video.mp4.part").write_bytes(b"partial")
+        on_progress(_progress(100))
+        raise AssertionError("the download was not stopped")
+
+    mocker.patch.object(ytdlp, "download", side_effect=delete_then_report)
+    download = _create(user)
+    downloads.run(download.id)
+    assert _count_downloads() == 0
+    assert not downloads.get_download_dir(download.id).exists()
+    # a deletion is not an error
+    assert caplog.records == []
 
 
 def test_start_queues_the_downloads_beyond_the_maximum(user, mocker):

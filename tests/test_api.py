@@ -232,14 +232,19 @@ def test_create_download_starts_a_quick_download(client, headers, user, start):
         "completed_at": None,
         "created_at": download.created_at,
         "error": "",
+        "eta_seconds": None,
         "expires_at": None,
         "file_name": "song",
+        "file_size": None,
         "format": "mp3",
         "format_id": "",
         "id": download.id,
         "kind": ytdlp.KIND_AUDIO,
+        "progress_percent": None,
         "quality": "128k",
         "retain": True,
+        "speed_bytes_per_second": None,
+        "started_at": None,
         "status": downloads.STATUS_QUEUED,
         "title": "",
         "url": TEST_URL,
@@ -271,14 +276,19 @@ def test_create_download_starts_the_download(client, headers, user, start):
         "completed_at": None,
         "created_at": download.created_at,
         "error": "",
+        "eta_seconds": None,
         "expires_at": None,
         "file_name": "",
+        "file_size": None,
         "format": "",
         "format_id": "18",
         "id": download.id,
         "kind": ytdlp.KIND_VIDEO,
+        "progress_percent": None,
         "quality": "",
         "retain": False,
+        "speed_bytes_per_second": None,
+        "started_at": None,
         "status": downloads.STATUS_QUEUED,
         "title": "",
         "url": TEST_URL,
@@ -346,6 +356,43 @@ def test_create_token_rejects_invalid_credentials(client, user, username, passwo
     assert response.status_code == 401
     assert response.json() == {"error": api.INVALID_CREDENTIALS_ERROR}
     assert response.headers["Cache-Control"] == NO_STORE
+
+
+def test_delete_download_deletes_the_download_and_its_file(client, headers, user):
+    download = _complete(user)
+    kept = _complete(user)
+    response = client.delete(f"{DOWNLOADS_URL}/{download.id}", headers=headers)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert response.headers["Cache-Control"] == NO_STORE
+    assert downloads.list_for_user(user) == [downloads.get(user, kept.id)]
+    assert not downloads.get_download_dir(download.id).exists()
+    assert downloads.get_file_path(downloads.get(user, kept.id)).is_file()
+    assert client.get(f"{DOWNLOADS_URL}/{download.id}", headers=headers).status_code == 404
+    assert client.delete(f"{DOWNLOADS_URL}/{download.id}", headers=headers).status_code == 404
+
+
+def test_delete_download_does_not_delete_a_missing_download(client, headers):
+    response = client.delete(f"{DOWNLOADS_URL}/42", headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+
+
+def test_delete_download_does_not_delete_the_download_of_another_user(client, headers, other_user):
+    download = _complete(other_user)
+    response = client.delete(f"{DOWNLOADS_URL}/{download.id}", headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+    assert downloads.get(other_user, download.id) is not None
+    assert downloads.get_file_path(downloads.get(other_user, download.id)).is_file()
+
+
+def test_delete_download_requires_a_token(client, user):
+    download = _complete(user)
+    response = client.delete(f"{DOWNLOADS_URL}/{download.id}")
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert downloads.get(user, download.id) is not None
 
 
 def test_delete_token_accepts_the_token_of_a_web_session(client, user):
@@ -436,6 +483,8 @@ def test_get_download_requires_a_token(client, user):
 
 def test_get_download_returns_the_status_of_the_download(client, headers, user, mocker):
     path = downloads.get_download_dir(1) / "zoo.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(FILE_CONTENT)
     mocker.patch.object(
         ytdlp, "download", return_value=ytdlp.Downloaded(path=path, title="Me at the zoo")
     )
@@ -448,7 +497,10 @@ def test_get_download_returns_the_status_of_the_download(client, headers, user, 
     assert "username" not in body
     assert body["status"] == downloads.STATUS_COMPLETED
     assert body["file_name"] == "zoo.mp4"
+    assert body["file_size"] == len(FILE_CONTENT)
+    assert body["progress_percent"] == 100
     assert body["title"] == "Me at the zoo"
+    assert body["created_at"] <= body["started_at"] <= body["completed_at"]
     assert body["expires_at"] == body["completed_at"] + downloads.RETENTION_SECONDS
 
 

@@ -10,7 +10,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,16 +20,38 @@ from yudo import auth, db, ytdlp
 CLEANUP_INTERVAL_SECONDS = 60
 DOWNLOADS_DIR_DEFAULT = "downloads"
 DOWNLOADS_DIR_ENV_VAR = "YUDO_DOWNLOADS_DIR"
+# the columns of a download, in the order of the fields of ``Download``
+DOWNLOAD_COLUMNS = (
+    "codec",
+    "completed_at",
+    "created_at",
+    "error",
+    "eta_seconds",
+    "expires_at",
+    "file_name",
+    "file_size",
+    "format",
+    "format_id",
+    "id",
+    "kind",
+    "progress_percent",
+    "quality",
+    "retain",
+    "speed_bytes_per_second",
+    "started_at",
+    "status",
+    "title",
+    "url",
+)
 INTERRUPTED_ERROR = "The download was interrupted by a restart of the application."
 MAX_CONCURRENT_DOWNLOADS = 2
 # the largest integer that SQLite stores
 MAX_INTEGER = 2**63 - 1
+# the progress of a running download is recorded, and its deletion noticed, this often
+PROGRESS_INTERVAL_SECONDS = 1
 RETENTION_SECONDS = 60 * 60
 SELECT_DOWNLOADS = (
-    "SELECT downloads.codec, downloads.completed_at, downloads.created_at, downloads.error, "
-    "downloads.expires_at, downloads.file_name, downloads.format, downloads.format_id, "
-    "downloads.id, downloads.kind, downloads.quality, downloads.retain, downloads.status, "
-    "downloads.title, downloads.url, users.username "
+    f"SELECT {', '.join(f'downloads.{column}' for column in DOWNLOAD_COLUMNS)}, users.username "
     "FROM downloads JOIN users ON users.id = downloads.user_id "
 )
 STATUS_COMPLETED = "completed"
@@ -48,6 +70,10 @@ logger = logging.getLogger(__name__)
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
 
 
+class CancelledError(Exception):
+    """Raised to stop a running download that its user deleted."""
+
+
 @dataclass(frozen=True)
 class Download:
     """A download requested by a user.
@@ -61,16 +87,23 @@ class Download:
         completed_at: When the download completed or failed, in seconds since the epoch.
         created_at: When the download was requested, in seconds since the epoch.
         error: Why the download failed, or an empty string.
+        eta_seconds: The estimated number of seconds left, while the download runs, if known.
         expires_at: When the file is deleted, in seconds since the epoch,
             or None if it is retained or the download did not complete.
         file_name: The name of the downloaded file. Until the download completes,
             the name chosen by the user, or an empty string.
+        file_size: The size of the downloaded file, in bytes, once the download completed.
         format: The format of the file, for a quick download.
         format_id: The identifier of the format, for a download after an analysis.
         id: The identifier of the download.
         kind: The kind of the format: ``audio`` (audio only) or ``video``.
+        progress_percent: The part of the file that was downloaded, from 0 to 100, if known:
+            a video and its audio are two files, downloaded one after the other.
         quality: The quality, for a quick download.
         retain: Whether the file is retained, instead of being deleted after 1 hour.
+        speed_bytes_per_second: The speed of the download, in bytes per second,
+            while the download runs, if known.
+        started_at: When the download started to run, in seconds since the epoch.
         status: ``queued``, ``downloading``, ``completed``, ``failed``,
             or ``expired`` if the file was deleted.
         title: The title of the video, if known.
@@ -82,14 +115,19 @@ class Download:
     completed_at: int | None
     created_at: int
     error: str
+    eta_seconds: int | None
     expires_at: int | None
     file_name: str
+    file_size: int | None
     format: str
     format_id: str
     id: int
     kind: str
+    progress_percent: int | None
     quality: str
     retain: bool
+    speed_bytes_per_second: int | None
+    started_at: int | None
     status: str
     title: str
     url: str
@@ -105,24 +143,9 @@ def _from_row(row: tuple[Any, ...]) -> Download:
     Returns:
         The download.
     """
-    return Download(
-        codec=row[0],
-        completed_at=row[1],
-        created_at=row[2],
-        error=row[3],
-        expires_at=row[4],
-        file_name=row[5],
-        format=row[6],
-        format_id=row[7],
-        id=row[8],
-        kind=row[9],
-        quality=row[10],
-        retain=bool(row[11]),
-        status=row[12],
-        title=row[13],
-        url=row[14],
-        username=row[15],
-    )
+    values = dict(zip((*DOWNLOAD_COLUMNS, "username"), row, strict=True))
+    values["retain"] = bool(values["retain"])
+    return Download(**values)
 
 
 def _insert(username: str, values: dict[str, Any]) -> Download:
@@ -153,6 +176,44 @@ def _insert(username: str, values: dict[str, Any]) -> Download:
         return _from_row(
             connection.execute(SELECT_DOWNLOADS + "WHERE downloads.id = ?", (row[0],)).fetchone()
         )
+
+
+def _progress_recorder(download_id: int) -> Callable[[ytdlp.Progress], None]:
+    """Create what records the progress of a running download, and notices its deletion.
+
+    Args:
+        download_id: The identifier of the download.
+
+    Returns:
+        A function that takes the progress of the download, and records it,
+        but not more often than every ``PROGRESS_INTERVAL_SECONDS``, unless a file is complete.
+        It raises ``CancelledError`` if the download is not running anymore,
+        because its user deleted it: so the download stops.
+    """
+    recorded_at = 0.0
+
+    def record(progress: ytdlp.Progress) -> None:
+        nonlocal recorded_at
+        now = time.monotonic()
+        if progress.percent != 100 and now - recorded_at < PROGRESS_INTERVAL_SECONDS:
+            return
+        recorded_at = now
+        with db.connect() as connection:
+            updated = connection.execute(
+                "UPDATE downloads SET eta_seconds = ?, progress_percent = ?, "
+                "speed_bytes_per_second = ? WHERE id = ? AND status = ?",
+                (
+                    progress.eta_seconds,
+                    progress.percent,
+                    progress.speed_bytes_per_second,
+                    download_id,
+                    STATUS_DOWNLOADING,
+                ),
+            ).rowcount
+        if not updated:
+            raise CancelledError
+
+    return record
 
 
 def _remove_files(download_id: int) -> None:
@@ -315,6 +376,31 @@ def create_quick(
     )
 
 
+def delete(username: str, download_id: int) -> bool:
+    """Delete a download of a user, and its files.
+
+    A download that is queued does not start, and one that is running stops
+    as soon as it reports its progress.
+
+    Args:
+        username: The user.
+        download_id: The identifier of the download.
+
+    Returns:
+        Whether the download was deleted: not if it does not exist,
+        or it is the one of another user.
+    """
+    with db.connect() as connection:
+        deleted = connection.execute(
+            "DELETE FROM downloads WHERE id = ? "
+            "AND user_id = (SELECT id FROM users WHERE username = ?)",
+            (download_id, username),
+        ).rowcount
+    if deleted:
+        _remove_files(download_id)
+    return bool(deleted)
+
+
 def delete_expired(now: int | None = None) -> int:
     """Delete the files of the completed downloads whose time to live is over.
 
@@ -346,7 +432,8 @@ def fail_interrupted() -> int:
     """
     with db.connect() as connection:
         rows = connection.execute(
-            "UPDATE downloads SET status = ?, error = ?, completed_at = ? "
+            "UPDATE downloads SET status = ?, error = ?, completed_at = ?, "
+            "eta_seconds = NULL, speed_bytes_per_second = NULL "
             "WHERE status IN (?, ?) RETURNING id",
             (STATUS_FAILED, INTERRUPTED_ERROR, int(time.time()), STATUS_DOWNLOADING, STATUS_QUEUED),
         ).fetchall()
@@ -454,21 +541,27 @@ def run(download_id: int) -> None:
     """
     with db.connect() as connection:
         row = connection.execute(
-            "UPDATE downloads SET status = ? WHERE id = ? AND status = ? "
+            "UPDATE downloads SET status = ?, started_at = ? WHERE id = ? AND status = ? "
             "RETURNING url, kind, format_id, file_name, retain, codec, format, quality",
-            (STATUS_DOWNLOADING, download_id, STATUS_QUEUED),
+            (STATUS_DOWNLOADING, int(time.time()), download_id, STATUS_QUEUED),
         ).fetchone()
     if row is None:
         return
     url, kind, format_id, file_name, retain, codec, format, quality = row
     directory = get_download_dir(download_id)
+    on_progress = _progress_recorder(download_id)
     try:
         if format_id:
-            downloaded = ytdlp.download(url, kind, format_id, directory, file_name)
+            downloaded = ytdlp.download(url, kind, format_id, directory, file_name, on_progress)
         else:
             downloaded = ytdlp.download_quick(
-                url, kind, codec, format, quality, directory, file_name
+                url, kind, codec, format, quality, directory, file_name, on_progress
             )
+        file_size = downloaded.path.stat().st_size
+    except CancelledError:
+        # the user deleted the download while it was running
+        _remove_files(download_id)
+        return
     except Exception as err:
         if isinstance(err, ytdlp.YtdlpError):
             error = str(err)
@@ -478,18 +571,22 @@ def run(download_id: int) -> None:
         _remove_files(download_id)
         with db.connect() as connection:
             connection.execute(
-                "UPDATE downloads SET status = ?, error = ?, completed_at = ? WHERE id = ?",
+                "UPDATE downloads SET status = ?, error = ?, completed_at = ?, "
+                "eta_seconds = NULL, speed_bytes_per_second = NULL WHERE id = ?",
                 (STATUS_FAILED, error, int(time.time()), download_id),
             )
         return
     now = int(time.time())
     with db.connect() as connection:
         updated = connection.execute(
-            "UPDATE downloads SET status = ?, file_name = ?, completed_at = ?, expires_at = ?, "
+            "UPDATE downloads SET status = ?, file_name = ?, file_size = ?, completed_at = ?, "
+            "expires_at = ?, eta_seconds = NULL, progress_percent = 100, "
+            "speed_bytes_per_second = NULL, "
             "title = CASE WHEN ? != '' THEN ? ELSE title END WHERE id = ?",
             (
                 STATUS_COMPLETED,
                 downloaded.path.name,
+                file_size,
                 now,
                 None if retain else now + RETENTION_SECONDS,
                 downloaded.title,

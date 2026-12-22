@@ -137,6 +137,7 @@ class FakeYoutubeDL:
         ext: The extension of the file that a download creates.
         info: The result of ``extract_info``.
         options: The options that the last instance was created with.
+        progress: What a download reports to the progress hooks, before creating the file.
         skip_download: Whether a download creates no file, like for a refused video.
     """
 
@@ -146,6 +147,7 @@ class FakeYoutubeDL:
         self.ext = "mp4"
         self.info = copy.deepcopy(TEST_INFO)
         self.options: dict[str, Any] = {}
+        self.progress: list[dict[str, Any]] = []
         self.skip_download = False
 
     def __call__(self, options: dict[str, Any]) -> "FakeYoutubeDL":
@@ -162,6 +164,10 @@ class FakeYoutubeDL:
         self.calls.append((url, download))
         if self.error is not None:
             raise self.error
+        if download:
+            for status in self.progress:
+                for hook in self.options.get("progress_hooks", []):
+                    hook(status)
         if download and not self.skip_download:
             template = self.options["outtmpl"]["default"]
             if template == ytdlp.DEFAULT_OUTPUT_TEMPLATE:

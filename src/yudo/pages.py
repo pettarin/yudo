@@ -9,16 +9,21 @@ from typing import Literal
 import reflex as rx
 
 from yudo import downloads, state, ytdlp
-from yudo.state import AuthState, DownloadState, HistoryState
+from yudo.state import (
+    AUDIO_FORMAT_LABELS,
+    AUDIO_QUALITY_LABELS,
+    KIND_LABELS,
+    VIDEO_CODEC_LABELS,
+    VIDEO_FORMAT_LABELS,
+    VIDEO_QUALITY_LABELS,
+    AuthState,
+    DownloadState,
+    HistoryEntry,
+    HistoryState,
+    InfoState,
+)
 
 APP_NAME = "yudo"
-AUDIO_FORMAT_LABELS = {"auto": "Auto", "m4a": "M4A", "mp3": "MP3", "ogg": "OGG"}
-AUDIO_QUALITY_LABELS = {
-    "best": "Best",
-    "192k": "192 kbps",
-    "128k": "128 kbps",
-    "96k": "96 kbps",
-}
 # an audio has no codec to prefer
 AUDIO_CODEC_LABELS = {"auto": "Auto"}
 CODEC_SELECT_ID = "codec"
@@ -28,25 +33,80 @@ FORMATS_MAX_HEIGHT = "22em"
 FORMATS_SCROLLBAR_GUTTER = "1em"
 FORMAT_SELECT_ID = "format"
 HISTORY_TITLE = "History"
-KIND_LABELS = {"video": "Video", "audio": "Audio only"}
+HISTORY_WIDTH = "90em"
+ICON_SIZE = 16
+INFO_TITLE = "Download"
 KIND_SELECT_ID = "kind"
+# shown in place of what is unknown, or does not apply
+MISSING = "—"
 PAGE_WIDTH = "46em"
 PASSWORD_INPUT_ID = "password"
+PROGRESS_WIDTH = "6em"
 QUALITY_SELECT_ID = "quality"
 URL_INPUT_ID = "url"
 USERNAME_INPUT_ID = "username"
-VIDEO_CODEC_LABELS = {"auto": "Auto", "h264": "H.264", "h265": "H.265", "vp9": "VP9", "av1": "AV1"}
-VIDEO_FORMAT_LABELS = {"auto": "Auto", "mp4": "MP4", "webm": "WebM", "mkv": "MKV"}
-VIDEO_QUALITY_LABELS = {
-    "best": "Best",
-    "2160p": "2160p",
-    "1440p": "1440p",
-    "1080p": "1080p",
-    "720p": "720p",
-    "480p": "480p",
-    "360p": "360p",
-    "240p": "240p",
-}
+
+
+def _action(
+    label: str,
+    icon: str,
+    on_click: rx.event.EventSpec,
+    *,
+    color_scheme: Literal["red"] | None = None,
+    disabled: bool | rx.Var[bool] = False,
+) -> rx.Component:
+    """Create the button of an action on a download, shown as an icon.
+
+    Args:
+        label: What the button does: its accessible name, and its tooltip.
+        icon: The name of the icon.
+        on_click: What the button does.
+        color_scheme: The color of the button, or None for the one of the application.
+        disabled: Whether the action is not available.
+
+    Returns:
+        The button.
+    """
+    return rx.tooltip(
+        rx.icon_button(
+            _icon(icon),
+            aria_label=label,
+            color_scheme=color_scheme,
+            disabled=disabled,
+            on_click=on_click,
+            variant="ghost",
+        ),
+        content=label,
+    )
+
+
+def _action_link(
+    label: str, icon: str, href: str | rx.Var[str], *, is_external: bool
+) -> rx.Component:
+    """Create the link of an action on a download, shown as an icon, like a button.
+
+    Args:
+        label: Where the link goes: its accessible name, and its tooltip.
+        icon: The name of the icon.
+        href: Where the link goes.
+        is_external: Whether the link opens in a new tab of the browser.
+
+    Returns:
+        The link.
+    """
+    return rx.tooltip(
+        rx.icon_button(
+            rx.link(
+                _icon(icon),
+                aria_label=label,
+                href=href,
+                is_external=is_external,
+            ),
+            as_child=True,
+            variant="ghost",
+        ),
+        content=label,
+    )
 
 
 def _callout(
@@ -91,17 +151,32 @@ def _field(label: str, control_id: str, control: rx.Component) -> rx.Component:
     )
 
 
-def _label(value: rx.Var[str], labels: dict[str, str]) -> rx.Var[str]:
-    """Show the label of an option of a quick download.
+def _icon(name: str) -> rx.Component:
+    """Create an icon, as large as the text around it.
 
     Args:
-        value: The option.
-        labels: The labels of the options.
+        name: The name of the icon.
 
     Returns:
-        The label of the option, or the option itself if it has no label.
+        The icon.
     """
-    return rx.match(value, *labels.items(), value)
+    return rx.lucide.Icon.create(name, size=ICON_SIZE)
+
+
+def _info_item(label: str | rx.Var[str], value: str | rx.Var | rx.Component) -> rx.Component:
+    """Create an item of the details of a download.
+
+    Args:
+        label: What the item is.
+        value: The value of the item.
+
+    Returns:
+        The item.
+    """
+    return rx.data_list.item(
+        rx.data_list.label(label, min_width="8em"),
+        rx.data_list.value(value, overflow_wrap="anywhere"),
+    )
 
 
 def _local_time(timestamp: rx.Var[int | None]) -> rx.Var[str]:
@@ -187,31 +262,63 @@ def _page(view: rx.Component) -> rx.Component:
     )
 
 
-def _quick_options(download: rx.vars.ObjectVar[downloads.Download]) -> rx.Component:
-    """Describe the options of a quick download of the history.
+def _time(timestamp: rx.Var[int | None]) -> rx.Var[str]:
+    """Format a time that can be unknown, in the time zone and in the language of the browser.
 
     Args:
-        download: The quick download.
+        timestamp: The time, in seconds since the epoch, or None.
 
     Returns:
-        The options that the download was asked with.
+        The date and the time, as the browser writes them, or a dash.
     """
-    return rx.cond(
-        download.kind == ytdlp.KIND_AUDIO,
-        rx.fragment(
-            " · Format: ",
-            _label(download.format, AUDIO_FORMAT_LABELS),
-            " · Quality: ",
-            _label(download.quality, AUDIO_QUALITY_LABELS),
+    return rx.cond(timestamp, _local_time(timestamp), MISSING)
+
+
+def _value(value: rx.Var[str]) -> rx.Var[str]:
+    """Show a detail of a download that can be unknown, or not apply.
+
+    Args:
+        value: The detail, or an empty string.
+
+    Returns:
+        The detail, or a dash.
+    """
+    return rx.cond(value != "", value, MISSING)
+
+
+def delete_dialog() -> rx.Component:
+    """Create the dialog that asks to confirm the deletion of a download of the history.
+
+    Returns:
+        The dialog, shown while the user is asked.
+    """
+    return rx.alert_dialog.root(
+        rx.alert_dialog.content(
+            rx.alert_dialog.title("Delete the download?"),
+            rx.alert_dialog.description(
+                "The download of '",
+                HistoryState.delete_title,
+                "' is removed from the history, and its file is deleted. "
+                "If it is still running, it is stopped.",
+                overflow_wrap="anywhere",
+                size="2",
+            ),
+            rx.flex(
+                rx.button(
+                    "Cancel",
+                    color_scheme="gray",
+                    on_click=HistoryState.cancel_delete,
+                    variant="soft",
+                ),
+                rx.button("Delete", color_scheme="red", on_click=HistoryState.confirm_delete),
+                justify="end",
+                margin_top="1em",
+                spacing="3",
+            ),
         ),
-        rx.fragment(
-            " · Codec: ",
-            _label(download.codec, VIDEO_CODEC_LABELS),
-            " · Format: ",
-            _label(download.format, VIDEO_FORMAT_LABELS),
-            " · Quality: ",
-            _label(download.quality, VIDEO_QUALITY_LABELS),
-        ),
+        # e.g. the Escape key
+        on_open_change=HistoryState.cancel_delete,
+        open=HistoryState.is_deleting,
     )
 
 
@@ -336,9 +443,29 @@ def history() -> rx.Component:
             rx.heading(HISTORY_TITLE, as_="h2", size="5"),
             rx.cond(
                 HistoryState.has_entries,
-                rx.vstack(
-                    rx.foreach(HistoryState.entries, history_item),
-                    spacing="3",
+                rx.table.root(
+                    rx.table.header(
+                        rx.table.row(
+                            *[
+                                rx.table.column_header_cell(title, white_space="nowrap")
+                                for title in (
+                                    "Video",
+                                    "Status",
+                                    "Speed",
+                                    "ETA",
+                                    "Type",
+                                    "Quality",
+                                    "Codec / Format",
+                                    "File Size",
+                                    "Requested",
+                                    "Actions",
+                                )
+                            ],
+                        ),
+                    ),
+                    rx.table.body(rx.foreach(HistoryState.entries, history_row)),
+                    size="1",
+                    variant="surface",
                     width="100%",
                 ),
                 rx.text("No downloads yet.", color_scheme="gray"),
@@ -364,7 +491,8 @@ def history() -> rx.Component:
                     width="100%",
                 ),
             ),
-            max_width=PAGE_WIDTH,
+            delete_dialog(),
+            max_width=HISTORY_WIDTH,
             on_mount=HistoryState.load,
             padding="4",
             spacing="5",
@@ -373,82 +501,38 @@ def history() -> rx.Component:
     )
 
 
-def history_item(download: rx.vars.ObjectVar[downloads.Download]) -> rx.Component:
-    """Create the card of a download of the history.
+def history_actions(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
+    """Create the buttons of the actions on a download of the history.
 
     Args:
         download: The download.
 
     Returns:
-        The card, with the video, the status of the download, and its details.
+        The buttons that download the file, open the video, show the details
+        of the download, and delete it.
     """
-    return rx.card(
-        rx.vstack(
-            rx.flex(
-                rx.link(
-                    rx.cond(download.title != "", download.title, download.url),
-                    href=download.url,
-                    is_external=True,
-                    overflow_wrap="anywhere",
-                    weight="medium",
-                ),
-                rx.spacer(),
-                status_badge(download.status),
-                align="start",
-                spacing="3",
-                width="100%",
-            ),
-            rx.text(
-                rx.cond(download.kind == ytdlp.KIND_AUDIO, "Audio only", "Video"),
-                rx.cond(download.format_id == "", _quick_options(download)),
-                rx.cond(download.file_name != "", rx.fragment(" · ", download.file_name)),
-                " · Requested ",
-                _local_time(download.created_at),
-                color_scheme="gray",
-                overflow_wrap="anywhere",
-                size="2",
-            ),
-            rx.match(
-                download.status,
-                (
-                    downloads.STATUS_COMPLETED,
-                    rx.flex(
-                        rx.text(
-                            rx.cond(
-                                download.retain,
-                                "The file is retained",
-                                rx.fragment(
-                                    "The file is deleted ", _local_time(download.expires_at)
-                                ),
-                            ),
-                            size="2",
-                        ),
-                        rx.spacer(),
-                        rx.button(
-                            "Download",
-                            on_click=HistoryState.download_file(download.id),
-                            size="1",
-                            variant="soft",
-                        ),
-                        align="center",
-                        spacing="3",
-                        width="100%",
-                    ),
-                ),
-                (
-                    downloads.STATUS_EXPIRED,
-                    rx.text("The file was deleted", color_scheme="gray", size="2"),
-                ),
-                (
-                    downloads.STATUS_FAILED,
-                    rx.text(download.error, color_scheme="red", role="alert", size="2"),
-                ),
-                rx.fragment(),
-            ),
-            spacing="2",
-            width="100%",
+    return rx.flex(
+        _action(
+            "Download the file",
+            "download",
+            HistoryState.download_file(download.id),
+            disabled=download.status != downloads.STATUS_COMPLETED,
         ),
-        width="100%",
+        _action_link("Open the original URL", "external-link", download.url, is_external=True),
+        _action_link(
+            "Details of the download",
+            "info",
+            f"{state.INFO_ROUTE}/{download.id}",
+            is_external=False,
+        ),
+        _action(
+            "Delete the download",
+            "trash-2",
+            HistoryState.ask_delete(download.id),
+            color_scheme="red",
+        ),
+        align="center",
+        spacing="4",
     )
 
 
@@ -459,6 +543,75 @@ def history_page() -> rx.Component:
         The page.
     """
     return _page(history())
+
+
+def history_row(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
+    """Create the row of a download of the history.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The row: the title of the video downloads the file, once the download completed.
+    """
+    return rx.table.row(
+        rx.table.row_header_cell(
+            rx.cond(
+                download.status == downloads.STATUS_COMPLETED,
+                rx.link(
+                    download.title,
+                    href="#",
+                    on_click=HistoryState.download_file(download.id).prevent_default,
+                    title="Download the file",
+                ),
+                download.title,
+            ),
+            min_width="14em",
+            overflow_wrap="anywhere",
+            # unlike the other cells of the row
+            white_space="normal",
+        ),
+        rx.table.cell(
+            rx.match(
+                download.status,
+                (
+                    downloads.STATUS_COMPLETED,
+                    rx.tooltip(
+                        # a tooltip needs an element to describe
+                        rx.el.span(status_badge(download.status)),
+                        content=rx.cond(
+                            download.retain,
+                            "The file is kept forever",
+                            f"The file is deleted {_local_time(download.expires_at)}",
+                        ),
+                    ),
+                ),
+                (downloads.STATUS_DOWNLOADING, progress(download)),
+                (
+                    downloads.STATUS_FAILED,
+                    rx.tooltip(rx.el.span(status_badge(download.status)), content=download.error),
+                ),
+                status_badge(download.status),
+            ),
+        ),
+        rx.table.cell(download.speed),
+        rx.table.cell(download.eta),
+        rx.table.cell(download.kind),
+        rx.table.cell(_value(download.quality)),
+        rx.table.cell(
+            rx.cond(
+                download.codec != "",
+                f"{download.codec} / {download.format}",
+                download.format,
+            ),
+        ),
+        rx.table.cell(_value(download.size)),
+        rx.table.cell(_local_time(download.created_at)),
+        rx.table.cell(history_actions(download)),
+        align="center",
+        key=download.id,
+        white_space="nowrap",
+    )
 
 
 def home() -> rx.Component:
@@ -489,6 +642,165 @@ def index() -> rx.Component:
         The page.
     """
     return _page(home())
+
+
+def info() -> rx.Component:
+    """Create the view of the details of a download.
+
+    Returns:
+        The view, which loads the download when it is shown.
+    """
+    return rx.center(
+        rx.vstack(
+            header("New download", state.HOME_ROUTE),
+            rx.link(
+                rx.flex(
+                    _icon("arrow-left"),
+                    HISTORY_TITLE,
+                    align="center",
+                    spacing="1",
+                ),
+                href=state.HISTORY_ROUTE,
+            ),
+            rx.foreach(InfoState.entries, info_card),
+            rx.cond(
+                InfoState.is_missing,
+                rx.text(
+                    "This download does not exist: it may have been deleted.",
+                    color_scheme="gray",
+                ),
+            ),
+            max_width=PAGE_WIDTH,
+            on_mount=InfoState.load,
+            padding="4",
+            spacing="5",
+            width="100%",
+        ),
+    )
+
+
+def info_card(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
+    """Create the card of the details of a download.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The card, with the buttons that download the file and delete the download.
+    """
+    is_completed = download.status == downloads.STATUS_COMPLETED
+    is_failed = download.status == downloads.STATUS_FAILED
+    is_running = download.status == downloads.STATUS_DOWNLOADING
+    return rx.card(
+        rx.vstack(
+            rx.flex(
+                rx.heading(download.title, as_="h2", overflow_wrap="anywhere", size="4"),
+                rx.spacer(),
+                status_badge(download.status),
+                align="start",
+                spacing="3",
+                width="100%",
+            ),
+            rx.cond(
+                is_failed,
+                rx.text(download.error, color_scheme="red", role="alert", size="2"),
+            ),
+            rx.data_list.root(
+                rx.cond(
+                    is_running,
+                    rx.fragment(
+                        _info_item("Progress", progress(download)),
+                        _info_item("Speed", _value(download.speed)),
+                        _info_item("ETA", _value(download.eta)),
+                    ),
+                ),
+                _info_item(
+                    "Original URL", rx.link(download.url, href=download.url, is_external=True)
+                ),
+                _info_item("Type", download.kind),
+                _info_item("Codec", _value(download.codec)),
+                _info_item("Format", _value(download.format)),
+                _info_item("Quality", _value(download.quality)),
+                _info_item("File name", _value(download.file_name)),
+                _info_item("File size", _value(download.size)),
+                _info_item("Queued at", _local_time(download.created_at)),
+                _info_item("Started at", _time(download.started_at)),
+                _info_item(
+                    rx.cond(is_failed, "Failed at", "Completed at"), _time(download.completed_at)
+                ),
+                _info_item(
+                    "File kept",
+                    rx.match(
+                        download.status,
+                        (downloads.STATUS_EXPIRED, "No: it was deleted"),
+                        (downloads.STATUS_FAILED, MISSING),
+                        rx.cond(
+                            download.retain,
+                            "Forever",
+                            rx.cond(
+                                is_completed,
+                                f"Until {_local_time(download.expires_at)}",
+                                "For 1 hour after the download",
+                            ),
+                        ),
+                    ),
+                ),
+                size="2",
+            ),
+            rx.flex(
+                rx.cond(
+                    is_completed,
+                    rx.button(
+                        _icon("download"),
+                        "Download",
+                        on_click=HistoryState.download_file(download.id),
+                    ),
+                ),
+                rx.alert_dialog.root(
+                    rx.alert_dialog.trigger(
+                        rx.button(
+                            _icon("trash-2"),
+                            "Delete",
+                            color_scheme="red",
+                            variant="soft",
+                        ),
+                    ),
+                    rx.alert_dialog.content(
+                        rx.alert_dialog.title("Delete the download?"),
+                        rx.alert_dialog.description(
+                            "The download is removed from the history, and its file is deleted. "
+                            "If it is still running, it is stopped.",
+                            size="2",
+                        ),
+                        rx.flex(
+                            rx.alert_dialog.cancel(
+                                rx.button("Cancel", color_scheme="gray", variant="soft"),
+                            ),
+                            rx.alert_dialog.action(
+                                rx.button("Delete", color_scheme="red", on_click=InfoState.delete),
+                            ),
+                            justify="end",
+                            margin_top="1em",
+                            spacing="3",
+                        ),
+                    ),
+                ),
+                spacing="3",
+            ),
+            spacing="4",
+            width="100%",
+        ),
+        width="100%",
+    )
+
+
+def info_page() -> rx.Component:
+    """Create the page of a download: the login dialog, until the user is authenticated.
+
+    Returns:
+        The page.
+    """
+    return _page(info())
 
 
 def login_dialog() -> rx.Component:
@@ -548,6 +860,27 @@ def login_dialog() -> rx.Component:
             max_width="90vw",
         ),
         min_height="100vh",
+    )
+
+
+def progress(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
+    """Show how far a running download is.
+
+    Args:
+        download: The download.
+
+    Returns:
+        A bar and the percentage; or the badge of the status, while the percentage is unknown.
+    """
+    return rx.cond(
+        download.progress_label != "",
+        rx.flex(
+            rx.progress(value=download.progress, width=PROGRESS_WIDTH),
+            rx.text(download.progress_label, size="1"),
+            align="center",
+            spacing="2",
+        ),
+        status_badge(download.status),
     )
 
 

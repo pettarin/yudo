@@ -28,8 +28,13 @@ CREATE TABLE IF NOT EXISTS downloads (
     status TEXT NOT NULL,
     error TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    started_at INTEGER,
     completed_at INTEGER,
-    expires_at INTEGER
+    expires_at INTEGER,
+    file_size INTEGER,
+    progress_percent INTEGER,
+    speed_bytes_per_second INTEGER,
+    eta_seconds INTEGER
 );
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,

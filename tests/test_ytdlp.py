@@ -201,6 +201,14 @@ def test_download_does_not_add_a_video_to_an_audio(fake_ytdlp, tmp_path):
     assert fake_ytdlp.options["format"] == "140"
 
 
+def test_download_does_not_listen_to_the_progress_by_default(fake_ytdlp, tmp_path):
+    fake_ytdlp.progress = [{"status": "downloading"}]
+    ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path / "a")
+    assert "progress_hooks" not in fake_ytdlp.options
+    ytdlp.download_quick(TEST_URL, ytdlp.KIND_VIDEO, "auto", "auto", "best", tmp_path / "b")
+    assert "progress_hooks" not in fake_ytdlp.options
+
+
 def test_download_does_not_repeat_the_extension_typed_by_the_user(fake_ytdlp, tmp_path):
     fake_ytdlp.ext = "m4a"
     downloaded = ytdlp.download(TEST_URL, ytdlp.KIND_AUDIO, "140", tmp_path, "song.M4A")
@@ -390,6 +398,19 @@ def test_download_quick_takes_the_video_closest_to_the_options(
     )
 
 
+def test_download_raises_the_error_of_the_progress_as_it_is(fake_ytdlp, tmp_path):
+    class StopError(Exception):
+        pass
+
+    def stop(progress):
+        raise StopError
+
+    fake_ytdlp.progress = [{"status": "downloading"}]
+    with pytest.raises(StopError):
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path, on_progress=stop)
+    assert not tmp_path.exists() or list(tmp_path.iterdir()) == []
+
+
 def test_download_rejects_a_live_stream(fake_ytdlp, tmp_path):
     fake_ytdlp.info["is_live"] = True
     fake_ytdlp.skip_download = True
@@ -437,6 +458,40 @@ def test_download_rejects_an_invalid_url(fake_ytdlp, tmp_path):
     assert fake_ytdlp.calls == []
 
 
+@pytest.mark.parametrize("quick", [False, True])
+def test_download_reports_its_progress(fake_ytdlp, tmp_path, quick):
+    fake_ytdlp.progress = [
+        {"status": "downloading", "downloaded_bytes": 0, "total_bytes": 2000},
+        {
+            "status": "downloading",
+            "downloaded_bytes": 500,
+            "total_bytes": 2000,
+            "speed": 1234.5,
+            "eta": 1.4,
+        },
+        # the size can be an estimate, which the download can exceed
+        {"status": "downloading", "downloaded_bytes": 900, "total_bytes_estimate": 800.0},
+        # nothing is known, e.g. for a stream that ffmpeg downloads
+        {"status": "downloading", "speed": None, "eta": None},
+        {"status": "finished", "downloaded_bytes": 2000, "total_bytes": 2000},
+        {"status": "error"},
+    ]
+    progress = []
+    if quick:
+        ytdlp.download_quick(
+            TEST_URL, ytdlp.KIND_VIDEO, "auto", "auto", "best", tmp_path, "", progress.append
+        )
+    else:
+        ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path, "", progress.append)
+    assert progress == [
+        ytdlp.Progress(eta_seconds=None, percent=0, speed_bytes_per_second=None),
+        ytdlp.Progress(eta_seconds=1, percent=25, speed_bytes_per_second=1234),
+        ytdlp.Progress(eta_seconds=None, percent=100, speed_bytes_per_second=None),
+        ytdlp.Progress(eta_seconds=None, percent=None, speed_bytes_per_second=None),
+        ytdlp.Progress(eta_seconds=None, percent=100, speed_bytes_per_second=None),
+    ]
+
+
 def test_download_reports_that_nothing_was_downloaded(fake_ytdlp, tmp_path):
     fake_ytdlp.skip_download = True
     with pytest.raises(ytdlp.YtdlpError, match="No file"):
@@ -473,11 +528,13 @@ def test_refuse_live_skips_the_live_streams_only(info, expected):
         (1, "1 kB"),
         (999_999, "999 kB"),
         (1_000_000, "1.0 MB"),
-        (1_250_000_000, "1250.0 MB"),
+        (999_900_000, "999.9 MB"),
+        (1_000_000_000, "1.00 GB"),
+        (1_250_000_000, "1.25 GB"),
     ],
 )
 def test_size_label(size, expected):
-    assert ytdlp._size_label(size) == expected
+    assert ytdlp.size_label(size) == expected
 
 
 @pytest.mark.parametrize(

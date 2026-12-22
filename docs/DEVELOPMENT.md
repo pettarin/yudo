@@ -54,8 +54,9 @@ with the "Type", "Codec", "Format", and "Quality" options below the URL.
 "Analyze" lists instead the available formats, in a "Video" panel and an "Audio only" panel:
 choose one format, and "Download selected format" starts its download in background.
 Either way, the confirmation of the download replaces the formats, and the URL is cleared.
-"History", in the header, lists the downloads and their status,
-with a "Download" button to save the file of each completed one.
+"History", in the header, lists the downloads in a table, with their status and their progress:
+the title of a completed download saves its file, and the icons of each row save the file,
+open the original URL, show the details of the download, and delete it.
 
 > [!NOTE]
 > The first run downloads the frontend tools and packages into the `.web/` directory:
@@ -135,6 +136,11 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   it does not need the browser to stay open. At most 2 downloads run at the same time.
 - The status of a download is `queued`, `downloading`, `completed`, or `failed`
   (with the error of `yt-dlp`).
+- While a download runs, `yt-dlp` reports its progress, which is recorded at most once
+  per second: the percentage, the speed, and the estimated time left. The progress is the one
+  of the file that is being downloaded: a video and its audio track are two files,
+  downloaded one after the other, so the percentage goes from 0 to 100 twice;
+  then it stays at 100 while `ffmpeg` merges or converts them.
 - The files of the download with identifier `N` are in the `N/` subdirectory
   of the downloads directory. The file is named after the title of the video,
   or as the user asked: the extension is always added.
@@ -143,16 +149,26 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   a task of the backend looks for the expired files every minute.
 - A download interrupted by a restart of the application is marked as `failed`
   when the application starts again.
+- Deleting a download removes its row and its files, whatever its status. A queued download
+  does not start; a running one stops the next time it reports its progress,
+  that is, within a few seconds.
 - Only single videos with `http://` or `https://` URLs are accepted:
   no playlists, no live streams.
-- The "History" page (`/history`) lists the downloads of the user, the most recent first,
-  20 per page, with their status: the `expired` ones too.
+- The "History" page (`/history`) lists the downloads of the user in a table,
+  the most recent first (by identifier), 20 per page, whatever their status:
+  the running ones show a progress bar, the speed, and the time left.
   The times are shown in the time zone of the browser.
-- A completed download has a "Download" button, until its file is deleted:
-  the backend checks the session and the download, then the browser asks
-  the REST API for the file, authenticated by the session cookie.
-- While the "History" page is open, it reloads the downloads every 3 seconds.
-  The browser keeps the timer and asks the backend: the refreshes stop
+- The title of a completed download, and the first icon of its row, save its file,
+  until the file is deleted: the backend checks the session and the download,
+  then the browser asks the REST API for the file, authenticated by the session cookie.
+- The other icons of a row open the original URL in another tab of the browser,
+  open the page of the download, and delete the download, after a confirmation.
+- The page of a download (`/downloads/N`) shows its details: the original URL, the type,
+  the codec, the format, the quality, the name and the size of the file, when the download
+  was queued, started, and completed, and until when the file is kept.
+  It has the buttons that save the file and delete the download.
+- While the "History" page or the page of a download is open, it reloads what it shows
+  every 2 seconds. The browser keeps the timer and asks the backend: the refreshes stop
   when the page is closed or left, or when the user signs out.
 
 
@@ -202,6 +218,9 @@ $ curl 'http://localhost:8000/api/v1/downloads?status=completed,failed&limit=20&
 # Save the file of a completed download, with the name that the server gives it
 $ curl -OJ http://localhost:8000/api/v1/downloads/1/file -H 'Authorization: Bearer <token>'
 
+# Delete a download and its file: if the download is running, it stops
+$ curl -X DELETE http://localhost:8000/api/v1/downloads/1 -H 'Authorization: Bearer <token>'
+
 # Revoke the token
 $ curl -X DELETE http://localhost:8000/api/v1/auth \
        -H 'Authorization: Bearer <token>'
@@ -215,6 +234,7 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 | `POST /api/v1/downloads` | JSON object with the `url` and `kind` (`video` or `audio`) strings; either the `format_id` string, to download a listed format, or the optional `codec` (default: `auto`), `format` (default: `auto`), and `quality` (default: `best`) strings, for a quick download; and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
 | `GET /api/v1/downloads` | Optional query parameters: `status` (one or more statuses, repeated or separated by commas), `limit` (at least 1; default: no limit), and `offset` (default: 0) | `200`, with the `downloads` of the user in the statuses, the most recent first, their `total` number, and the `limit` (`null` if none) and the `offset` of the request; `400` if a query parameter is not valid |
 | `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
+| `DELETE /api/v1/downloads/{id}` | | `204`, and the download and its file are deleted, whatever the status of the download: a running download stops; `404` if the download does not exist or it is the one of another user |
 | `GET /api/v1/downloads/{id}/file` | Optional `Range` header, to get a part of the file | `200` with the file, as an attachment with its name, or `206` with the part; `404` if the download does not exist or it is the one of another user; `409` if the download is not `completed`; `410` if the file was deleted |
 
 - All the endpoints but `POST /api/v1/auth` require the `Authorization: Bearer <token>` header,
@@ -225,8 +245,11 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
   `ext`, `resolution`, `fps`, `video_codec`, `audio_codec`, `bitrate_kbps`, `sample_rate_hz`,
   `size_bytes`, `has_audio`, and `note`. The unknown values are `null` or empty.
 - A download has `id`, `url`, `kind`, `format_id`, `codec`, `format`, `quality`, `title`,
-  `file_name`, `retain`, `status`, `error`, and the `created_at`, `completed_at`,
+  `file_name`, `retain`, `status`, `error`, and the `created_at`, `started_at`, `completed_at`,
   and `expires_at` times, in seconds since the epoch (see [Downloads](#downloads)).
+  It also has `file_size`, in bytes, once it completed; `progress_percent` (from 0 to 100),
+  once it started; and `speed_bytes_per_second` and `eta_seconds`, while it runs.
+  What is unknown, or does not apply, is `null`.
   A quick download has an empty `format_id`, and an empty `title` until it completes;
   the other downloads have empty `codec`, `format`, and `quality`.
   The file of a `completed` download is served by `GET /api/v1/downloads/{id}/file`.
@@ -377,7 +400,7 @@ yudo/
 │       ├── cli.py                          # the yudo-admin command line tool
 │       ├── db.py                           # access to the SQLite DB
 │       ├── downloads.py                    # downloads: records, execution, deletion
-│       ├── pages.py                        # pages and components (login dialog, forms, history)
+│       ├── pages.py                        # pages and components (login dialog, forms, history, download)
 │       ├── state.py                        # state and event handlers
 │       └── ytdlp.py                        # formats and downloads, with yt-dlp
 ├── tests/

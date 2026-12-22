@@ -6,6 +6,7 @@
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -124,6 +125,24 @@ class Format:
     video_codec: str
 
 
+@dataclass(frozen=True)
+class Progress:
+    """How far the download of a file is.
+
+    A video without an audio stream is downloaded as two files, then merged:
+    the progress is the one of the file that is being downloaded.
+
+    Attributes:
+        eta_seconds: The estimated number of seconds left, if known.
+        percent: The part of the file that was downloaded, from 0 to 100, if known.
+        speed_bytes_per_second: The speed of the download, in bytes per second, if known.
+    """
+
+    eta_seconds: int | None
+    percent: int | None
+    speed_bytes_per_second: int | None
+
+
 class YtdlpError(Exception):
     """Raised when yt-dlp cannot analyze or download a URL."""
 
@@ -211,7 +230,13 @@ def _codec(info: dict[str, Any], key: str) -> str:
     return str(codec).split(".")[0]
 
 
-def _download(url: str, options: dict[str, Any], directory: Path, name: str) -> Downloaded:
+def _download(
+    url: str,
+    options: dict[str, Any],
+    directory: Path,
+    name: str,
+    on_progress: Callable[[Progress], None] | None,
+) -> Downloaded:
     """Download a URL with yt-dlp.
 
     Args:
@@ -220,6 +245,8 @@ def _download(url: str, options: dict[str, Any], directory: Path, name: str) -> 
         directory: The directory to download the file into, created if missing.
         name: The name of the file, without the extension,
             or an empty string to name it after the title of the video.
+        on_progress: What to call with the progress of the download, while it runs, or None.
+            An error that it raises stops the download, and is raised as it is.
 
     Returns:
         The downloaded file.
@@ -228,6 +255,8 @@ def _download(url: str, options: dict[str, Any], directory: Path, name: str) -> 
         YtdlpError: If yt-dlp cannot download the URL.
     """
     options = _options() | options
+    if on_progress is not None:
+        options["progress_hooks"] = [_progress_hook(on_progress)]
     options["outtmpl"] = {
         "default": name.replace("%", "%%") + ".%(ext)s" if name else DEFAULT_OUTPUT_TEMPLATE
     }
@@ -298,7 +327,7 @@ def _format(info: dict[str, Any], kind: str) -> Format:
             video_codec,
             f"{bitrate} kbps" if bitrate else "",
         ]
-    parts += [_size_label(size), note]
+    parts += [size_label(size), note]
     if kind == KIND_VIDEO and not has_audio:
         parts.append("video only, best audio added")
     return Format(
@@ -389,6 +418,36 @@ def _options() -> dict[str, Any]:
     }
 
 
+def _progress_hook(on_progress: Callable[[Progress], None]) -> Callable[[dict[str, Any]], None]:
+    """Adapt a function that takes the progress of a download to what yt-dlp calls.
+
+    Args:
+        on_progress: What to call with the progress of the download.
+
+    Returns:
+        The progress hook of yt-dlp.
+    """
+
+    def hook(status: dict[str, Any]) -> None:
+        if status.get("status") == "finished":
+            on_progress(Progress(eta_seconds=None, percent=100, speed_bytes_per_second=None))
+        elif status.get("status") == "downloading":
+            total = _number(status, "total_bytes") or _number(status, "total_bytes_estimate")
+            on_progress(
+                Progress(
+                    eta_seconds=round(_number(status, "eta")) or None,
+                    percent=(
+                        min(int(100 * _number(status, "downloaded_bytes") / total), 100)
+                        if total
+                        else None
+                    ),
+                    speed_bytes_per_second=round(_number(status, "speed")) or None,
+                )
+            )
+
+    return hook
+
+
 def _refuse_live(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
     """Tell yt-dlp not to download a live stream, which has no end.
 
@@ -400,22 +459,6 @@ def _refuse_live(info: dict[str, Any], *, incomplete: bool = False) -> str | Non
         The reason for skipping the video, or None to download it.
     """
     return "Live streams are not supported." if info.get("is_live") else None
-
-
-def _size_label(size: int) -> str:
-    """Describe the size of a file.
-
-    Args:
-        size: The size, in bytes, or zero if unknown.
-
-    Returns:
-        The size in MB, or in kB if it is smaller than 1 MB, or an empty string.
-    """
-    if not size:
-        return ""
-    if size < 10**6:
-        return f"{max(size // 10**3, 1)} kB"
-    return f"{size / 10**6:.1f} MB"
 
 
 def _undouble_extension(path: Path) -> Path:
@@ -549,7 +592,12 @@ def analyze(url: str) -> Analysis:
 
 
 def download(
-    url: str, kind: str, format_id: str, directory: Path, file_name: str = ""
+    url: str,
+    kind: str,
+    format_id: str,
+    directory: Path,
+    file_name: str = "",
+    on_progress: Callable[[Progress], None] | None = None,
 ) -> Downloaded:
     """Download a URL in a format.
 
@@ -562,6 +610,8 @@ def download(
         directory: The directory to download the file into, created if missing.
         file_name: The name of the file, without the extension,
             or an empty string to name it after the title of the video.
+        on_progress: What to call with the progress of the download, while it runs, or None.
+            An error that it raises stops the download, and is raised as it is.
 
     Returns:
         The downloaded file.
@@ -576,7 +626,7 @@ def download(
     url = validate_url(url)
     name = validate_file_name(file_name)
     selector = f"{format_id}+bestaudio/{format_id}" if kind == KIND_VIDEO else format_id
-    return _download(url, {"format": selector}, directory, name)
+    return _download(url, {"format": selector}, directory, name, on_progress)
 
 
 def download_quick(
@@ -587,6 +637,7 @@ def download_quick(
     quality: str,
     directory: Path,
     file_name: str = "",
+    on_progress: Callable[[Progress], None] | None = None,
 ) -> Downloaded:
     """Download a URL without analyzing it first, in the format closest to the options.
 
@@ -604,6 +655,8 @@ def download_quick(
         directory: The directory to download the file into, created if missing.
         file_name: The name of the file, without the extension,
             or an empty string to name it after the title of the video.
+        on_progress: What to call with the progress of the download, while it runs, or None.
+            An error that it raises stops the download, and is raised as it is.
 
     Returns:
         The downloaded file.
@@ -619,7 +672,26 @@ def download_quick(
         options = _audio_options(format, quality)
     else:
         options = _video_options(codec, format, quality)
-    return _download(url, options, directory, name)
+    return _download(url, options, directory, name, on_progress)
+
+
+def size_label(size: int) -> str:
+    """Describe a number of bytes, like the size of a file.
+
+    Args:
+        size: The number of bytes, or zero if unknown.
+
+    Returns:
+        The size in GB, in MB if it is smaller than 1 GB, or in kB if it is smaller
+        than 1 MB, or an empty string if it is unknown.
+    """
+    if not size:
+        return ""
+    if size < 10**6:
+        return f"{max(size // 10**3, 1)} kB"
+    if size < 10**9:
+        return f"{size / 10**6:.1f} MB"
+    return f"{size / 10**9:.2f} GB"
 
 
 def validate_file_name(file_name: str) -> str:

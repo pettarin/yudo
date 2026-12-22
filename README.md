@@ -14,7 +14,7 @@ and to download it, as a video file or as an audio-only file.
 
 > [!NOTE]
 > `yudo` is in the alpha stage:
-> the files downloaded to the server can be fetched from it, but not yet deleted by the user.
+> until version 1.0.0, its database is not migrated when its schema changes, but created again.
 
 
 ## Features
@@ -33,18 +33,20 @@ and to download it, as a video file or as an audio-only file.
 - Optional name for the output file of every download
 - Automatic deletion of the downloaded files after about 1 hour,
   unless marked as "to be retained"
-- Download history, with the status of each download (queued, downloading,
-  completed, failed, or expired), refreshed while the page is open,
-  and a button to save the file of each completed download
+- Download history, as a table with the most recent download first, refreshed while
+  the page is open: the status of each download (queued, downloading, completed, failed,
+  or expired), and the progress, the speed, and the time left of the running ones
+- For each download of the history: save its file (also by clicking its title),
+  open the original URL, see its details in a page of its own, or delete it
+- Deletion of a download and of its file, which also stops a download that is running
 - REST API, beneath the Web application, to get a token, list the formats of a URL,
-  start a download, check its status, list the downloads by status, one page at a time,
-  and fetch the downloaded files
+  start a download, check its status and its progress, list the downloads by status,
+  one page at a time, fetch the downloaded files, and delete the downloads
   (see [Development](docs/DEVELOPMENT.md#rest-api))
 
 
 ## Planned Features
 
-- Delete the retained files
 - Download the whole history and all the files
 - REST API endpoints for all of the above
 

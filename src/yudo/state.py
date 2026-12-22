@@ -9,11 +9,19 @@ import json
 import os
 import secrets
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 import reflex as rx
 
 from yudo import api, auth, downloads, ytdlp
 
+AUDIO_FORMAT_LABELS = {"auto": "Auto", "m4a": "M4A", "mp3": "MP3", "ogg": "OGG"}
+AUDIO_QUALITY_LABELS = {
+    "best": "Best",
+    "192k": "192 kbps",
+    "128k": "128 kbps",
+    "96k": "96 kbps",
+}
 COOKIE_SECURE_ENV_VAR = "YUDO_COOKIE_SECURE"
 DOWNLOAD_STARTED = (
     "Download of {video} started in background. Check the History page for its progress."
@@ -21,11 +29,76 @@ DOWNLOAD_STARTED = (
 FORMAT_ERROR = "Select one of the formats."
 FORMAT_FIELD = "format"
 HISTORY_PAGE_SIZE = 20
-HISTORY_REFRESH_SECONDS = 3
+HISTORY_REFRESH_SECONDS = 2
 HISTORY_ROUTE = "/history"
 HOME_ROUTE = "/"
+INFO_ROUTE = "/downloads"
+KIND_LABELS = {"video": "Video", "audio": "Audio only"}
 LOGIN_ERROR = "Invalid username or password."
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
+VIDEO_CODEC_LABELS = {"auto": "Auto", "h264": "H.264", "h265": "H.265", "vp9": "VP9", "av1": "AV1"}
+VIDEO_FORMAT_LABELS = {"auto": "Auto", "mp4": "MP4", "webm": "WebM", "mkv": "MKV"}
+VIDEO_QUALITY_LABELS = {
+    "best": "Best",
+    "2160p": "2160p",
+    "1440p": "1440p",
+    "1080p": "1080p",
+    "720p": "720p",
+    "480p": "480p",
+    "360p": "360p",
+    "240p": "240p",
+}
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """A download, as the history and the page of its details show it.
+
+    Attributes:
+        codec: The preferred codec of the video, for a quick download of a video.
+        completed_at: When the download completed or failed, in seconds since the epoch.
+        created_at: When the download was requested, in seconds since the epoch.
+        error: Why the download failed, or an empty string.
+        eta: The estimated time left, like ``1m 05s``, while the download runs, if known.
+        expires_at: When the file is deleted, in seconds since the epoch,
+            or None if it is retained or the download did not complete.
+        file_name: The name of the downloaded file, or the one chosen by the user, if any.
+        format: The format of the file, for a quick download; otherwise
+            the identifier of the format chosen after the analysis, like ``ID 137``.
+        id: The identifier of the download.
+        kind: What was downloaded: ``Video`` or ``Audio only``.
+        progress: The part of the file that was downloaded, from 0 to 100; 0 if unknown.
+        progress_label: The part of the file that was downloaded, like ``42%``, if known.
+        quality: The quality, for a quick download.
+        retain: Whether the file is retained, instead of being deleted after 1 hour.
+        size: The size of the downloaded file, like ``3.1 MB``, once the download completed.
+        speed: The speed of the download, like ``1.6 MB/s``, while it runs, if known.
+        started_at: When the download started to run, in seconds since the epoch.
+        status: ``queued``, ``downloading``, ``completed``, ``failed``, or ``expired``.
+        title: The title of the video, or its URL while the title is unknown.
+        url: The URL of the video.
+    """
+
+    codec: str
+    completed_at: int | None
+    created_at: int
+    error: str
+    eta: str
+    expires_at: int | None
+    file_name: str
+    format: str
+    id: int
+    kind: str
+    progress: int
+    progress_label: str
+    quality: str
+    retain: bool
+    size: str
+    speed: str
+    started_at: int | None
+    status: str
+    title: str
+    url: str
 
 
 def _cookie_secure() -> bool:
@@ -35,6 +108,90 @@ def _cookie_secure() -> bool:
         Whether the YUDO_COOKIE_SECURE environment variable is set to a true value.
     """
     return os.environ.get(COOKIE_SECURE_ENV_VAR, "").strip().lower() in TRUE_VALUES
+
+
+def _duration_label(seconds: int | None) -> str:
+    """Describe a number of seconds.
+
+    Args:
+        seconds: The number of seconds, or None if unknown.
+
+    Returns:
+        The duration, like ``45s``, ``1m 05s``, or ``2h 03m``, or an empty string.
+    """
+    if seconds is None:
+        return ""
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+
+def _history_entry(download: downloads.Download) -> HistoryEntry:
+    """Describe a download, to show it.
+
+    Args:
+        download: The download.
+
+    Returns:
+        The download, with the labels of its options and of its numbers.
+    """
+    is_audio = download.kind == ytdlp.KIND_AUDIO
+    is_running = download.status == downloads.STATUS_DOWNLOADING
+    if download.format_id:
+        codec = quality = ""
+        format_label = f"ID {download.format_id}"
+    elif is_audio:
+        codec = ""
+        format_label = AUDIO_FORMAT_LABELS.get(download.format, download.format)
+        quality = AUDIO_QUALITY_LABELS.get(download.quality, download.quality)
+    else:
+        codec = VIDEO_CODEC_LABELS.get(download.codec, download.codec)
+        format_label = VIDEO_FORMAT_LABELS.get(download.format, download.format)
+        quality = VIDEO_QUALITY_LABELS.get(download.quality, download.quality)
+    speed = ytdlp.size_label(download.speed_bytes_per_second or 0)
+    return HistoryEntry(
+        codec=codec,
+        completed_at=download.completed_at,
+        created_at=download.created_at,
+        error=download.error,
+        eta=_duration_label(download.eta_seconds) if is_running else "",
+        expires_at=download.expires_at,
+        file_name=download.file_name,
+        format=format_label,
+        id=download.id,
+        kind=KIND_LABELS.get(download.kind, download.kind),
+        progress=download.progress_percent or 0,
+        progress_label="" if download.progress_percent is None else f"{download.progress_percent}%",
+        quality=quality,
+        retain=download.retain,
+        size=ytdlp.size_label(download.file_size or 0),
+        speed=f"{speed}/s" if speed and is_running else "",
+        started_at=download.started_at,
+        status=download.status,
+        title=download.title or download.url,
+        url=download.url,
+    )
+
+
+def _refresh_later(poll_id: str, callback: rx.event.EventCallback[str]) -> rx.event.EventSpec:
+    """Ask the browser to refresh what it shows in a few seconds.
+
+    The browser keeps the timer, so the refreshes stop when it closes the page.
+
+    Args:
+        poll_id: What identifies the opening of the page that schedules the refresh.
+        callback: What refreshes the page: it is called with ``poll_id``.
+
+    Returns:
+        The event that makes the browser wait, then call the callback.
+    """
+    return rx.call_script(
+        "new Promise((resolve) => setTimeout("
+        f"() => resolve({json.dumps(poll_id)}), {HISTORY_REFRESH_SECONDS * 1000}))",
+        callback=callback,
+    )
 
 
 class AuthState(rx.State):
@@ -389,12 +546,18 @@ class HistoryState(AuthState):
     """The downloads of the user, one page at a time, refreshed while they are shown.
 
     Attributes:
+        delete_id: The identifier of the download that the user is asked to confirm
+            the deletion of, or zero if there is none.
+        delete_title: The title of the download that the user is asked to confirm
+            the deletion of.
         entries: The downloads of the current page, the most recent first.
         offset: The number of downloads before the current page.
         total: The number of downloads of the user.
     """
 
-    entries: list[downloads.Download] = []
+    delete_id: int = 0
+    delete_title: str = ""
+    entries: list[HistoryEntry] = []
     offset: int = 0
     total: int = 0
     # identifies the last time the history was opened: the refreshes
@@ -404,6 +567,9 @@ class HistoryState(AuthState):
     def _reload(self) -> bool:
         """Read the current page of the downloads of the user from the DB.
 
+        If the page has no downloads anymore, because they were deleted,
+        the last page that has some is read instead.
+
         Returns:
             Whether the client is still authenticated.
         """
@@ -411,24 +577,64 @@ class HistoryState(AuthState):
         if not username:
             return False
         self.total = downloads.count_for_user(username)
-        self.entries = downloads.list_for_user(
-            username, limit=HISTORY_PAGE_SIZE, offset=self.offset
-        )
+        if self.offset >= self.total:
+            self.offset = max(0, (self.total - 1) // HISTORY_PAGE_SIZE * HISTORY_PAGE_SIZE)
+        self.entries = [
+            _history_entry(download)
+            for download in downloads.list_for_user(
+                username, limit=HISTORY_PAGE_SIZE, offset=self.offset
+            )
+        ]
         return True
 
     def _schedule_refresh(self) -> rx.event.EventSpec:
         """Ask the browser to refresh the history in a few seconds.
 
-        The browser keeps the timer, so the refreshes stop when it closes the page.
-
         Returns:
             The event that makes the browser wait, then call ``refresh``.
         """
-        return rx.call_script(
-            "new Promise((resolve) => setTimeout("
-            f"() => resolve({json.dumps(self._poll_id)}), {HISTORY_REFRESH_SECONDS * 1000}))",
-            callback=HistoryState.refresh,
-        )
+        return _refresh_later(self._poll_id, HistoryState.refresh)
+
+    @rx.event
+    def ask_delete(self, download_id: int) -> None:
+        """Ask the user to confirm the deletion of a download.
+
+        The download is remembered by its identifier, not by its row: the history
+        is refreshed while the user answers, and the rows can move.
+
+        Args:
+            download_id: The identifier of the download.
+        """
+        username = self._get_username()
+        if not username:
+            return
+        download = downloads.get(username, download_id)
+        if download is None:
+            self._reload()
+            return
+        self.delete_id = download.id
+        self.delete_title = download.title or download.url
+
+    @rx.event
+    def cancel_delete(self) -> None:
+        """Keep the download that the user was asked to confirm the deletion of."""
+        self.delete_id = 0
+        self.delete_title = ""
+
+    @rx.event
+    def confirm_delete(self) -> None:
+        """Delete the download that the user confirmed the deletion of, and its file.
+
+        If the download is running, it stops.
+        """
+        download_id = self.delete_id
+        self.delete_id = 0
+        self.delete_title = ""
+        username = self._get_username()
+        if not username or not download_id:
+            return
+        downloads.delete(username, download_id)
+        self._reload()
 
     @rx.event
     def download_file(self, download_id: int) -> rx.event.EventSpec | None:
@@ -479,6 +685,15 @@ class HistoryState(AuthState):
         """
         return self.offset > 0
 
+    @rx.var
+    def is_deleting(self) -> bool:
+        """Whether the user is being asked to confirm the deletion of a download.
+
+        Returns:
+            Whether the confirmation is shown.
+        """
+        return self.delete_id != 0
+
     @rx.event
     def load(self) -> rx.event.EventSpec | None:
         """Show the most recent downloads, and keep them refreshed, when the history opens.
@@ -518,7 +733,7 @@ class HistoryState(AuthState):
         """Refresh the current page, when the timer of the browser expires.
 
         Args:
-            poll_id: The identifier of the opening of the history that scheduled the refresh.
+            poll_id: What identifies the opening of the history that scheduled the refresh.
 
         Returns:
             The event that schedules the next refresh, or None if the refreshes stop:
@@ -527,3 +742,95 @@ class HistoryState(AuthState):
         if poll_id != self._poll_id or self.router.url.path.rstrip("/") != HISTORY_ROUTE:
             return None
         return self._schedule_refresh() if self._reload() else None
+
+
+class InfoState(AuthState):
+    """The details of a download of the user, refreshed while they are shown.
+
+    Attributes:
+        entries: The download, alone; or nothing if it was not loaded yet,
+            it does not exist, or it is the one of another user.
+        is_loaded: Whether the download was looked for.
+    """
+
+    entries: list[HistoryEntry] = []
+    is_loaded: bool = False
+    # identifies the last time the page was opened: the refreshes
+    # scheduled by the previous ones carry another value, and stop
+    _poll_id: str = ""
+
+    def _get_download_id(self) -> int | None:
+        """Get the identifier of the download from the path of the page, ``/downloads/<id>``.
+
+        Returns:
+            The identifier, or None if the page is not the one of a download.
+        """
+        route, _, download_id = self.router.url.path.rstrip("/").rpartition("/")
+        return int(download_id) if route == INFO_ROUTE and download_id.isdecimal() else None
+
+    def _reload(self) -> bool:
+        """Read the download of the page from the DB.
+
+        Returns:
+            Whether the client is still authenticated.
+        """
+        username = self._get_username()
+        if not username:
+            return False
+        download_id = self._get_download_id()
+        download = None if download_id is None else downloads.get(username, download_id)
+        self.entries = [] if download is None else [_history_entry(download)]
+        self.is_loaded = True
+        return True
+
+    @rx.event
+    def delete(self) -> rx.event.EventSpec | None:
+        """Delete the download of the page, and its file, then go back to the history.
+
+        Returns:
+            The event that opens the history, or None if the client was signed out.
+        """
+        username = self._get_username()
+        if not username:
+            return None
+        download_id = self._get_download_id()
+        if download_id is not None:
+            downloads.delete(username, download_id)
+        self.entries = []
+        return rx.redirect(HISTORY_ROUTE)
+
+    @rx.var
+    def is_missing(self) -> bool:
+        """Whether the download was looked for, and not found.
+
+        Returns:
+            Whether there is no download to show.
+        """
+        return self.is_loaded and not self.entries
+
+    @rx.event
+    def load(self) -> rx.event.EventSpec | None:
+        """Show the download, and keep it refreshed, when its page opens.
+
+        Returns:
+            The event that schedules the next refresh, or None if the client was signed out.
+        """
+        self.entries = []
+        self.is_loaded = False
+        self._poll_id = secrets.token_hex(8)
+        return _refresh_later(self._poll_id, InfoState.refresh) if self._reload() else None
+
+    @rx.event
+    def refresh(self, poll_id: str) -> rx.event.EventSpec | None:
+        """Refresh the download, when the timer of the browser expires.
+
+        Args:
+            poll_id: What identifies the opening of the page that scheduled the refresh.
+
+        Returns:
+            The event that schedules the next refresh, or None if the refreshes stop:
+            the page was opened again or left meanwhile, or the client was signed out.
+        """
+        if poll_id != self._poll_id or self._get_download_id() is None:
+            return None
+        return _refresh_later(self._poll_id, InfoState.refresh) if self._reload() else None

@@ -104,6 +104,24 @@ class AuthEndpoint(HTTPEndpoint):
 class DownloadEndpoint(HTTPEndpoint):
     """A download of the authenticated user."""
 
+    async def delete(self, request: Request) -> Response:
+        """Delete a download and its file: if the download is running, it stops.
+
+        Args:
+            request: The request, with the identifier of the download in its path.
+
+        Returns:
+            An empty response.
+
+        Raises:
+            HTTPException: With status 401 if the token is not valid, or 404 if
+                the download does not exist or it is the one of another user.
+        """
+        username = require_user(request)
+        if not downloads.delete(username, request.path_params["download_id"]):
+            raise HTTPException(status_code=404, detail=UNKNOWN_DOWNLOAD_ERROR)
+        return Response(status_code=204, headers=NO_STORE_HEADERS)
+
     async def get(self, request: Request) -> JSONResponse:
         """Get a download, to check its status.
 

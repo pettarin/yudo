@@ -9,7 +9,7 @@ from reflex.istate.data import RouterData
 
 from tests.conftest import TEST_PASSWORD, TEST_URL, TEST_USERNAME
 from yudo import api, auth, db, downloads, state, ytdlp
-from yudo.state import AuthState, DownloadState, HistoryState
+from yudo.state import AuthState, DownloadState, HistoryEntry, HistoryState, InfoState
 
 ANALYSIS = ytdlp.Analysis(
     audio_formats=[
@@ -84,6 +84,16 @@ def history_state(auth_state, user) -> HistoryState:
     return history_state
 
 
+@pytest.fixture
+def info_state(auth_state, user) -> InfoState:
+    """Create the state of a client that is authenticated, and shows the first download."""
+    auth_state.session_token = auth.create_session(user)
+    auth_state.username = user
+    info_state = auth_state.substates[InfoState.get_name()]
+    info_state.router = _router(f"{state.INFO_ROUTE}/1")
+    return info_state
+
+
 async def _analyze(download_state: DownloadState) -> list[bool]:
     """Run an analysis, and return whether it was shown as running at every update."""
     return [download_state.is_analyzing async for _ in download_state.analyze()]
@@ -111,9 +121,34 @@ def _create_downloads(username: str, count: int) -> list[downloads.Download]:
     return created[::-1]
 
 
+def _entries(created: list[downloads.Download]) -> list[HistoryEntry]:
+    """Describe some downloads as the history shows them."""
+    return [state._history_entry(download) for download in created]
+
+
 def _expire_sessions() -> None:
     with db.connect() as connection:
         connection.execute("UPDATE sessions SET expires_at = 0")
+
+
+def _quick_download(requested_kind: str, **values) -> downloads.Download:
+    """Create a quick download with the default options, then set some of its columns."""
+    download = downloads.create_quick(
+        TEST_USERNAME,
+        TEST_URL,
+        requested_kind,
+        codec=ytdlp.DEFAULT_CODEC,
+        file_name="",
+        format=ytdlp.DEFAULT_FORMAT,
+        quality=ytdlp.DEFAULT_QUALITY,
+        retain=False,
+    )
+    with db.connect() as connection:
+        for name, value in values.items():
+            connection.execute(
+                f"UPDATE downloads SET {name} = ? WHERE id = ?", (value, download.id)
+            )
+    return downloads.get(TEST_USERNAME, download.id)
 
 
 def _router(path: str, backend_url: str = BACKEND_URL) -> RouterData:
@@ -179,6 +214,60 @@ async def test_analyze_signs_out_when_the_session_expired(auth_state, download_s
     assert download_state.url == ""
 
 
+def test_ask_delete_asks_to_confirm_the_deletion_of_the_download(history_state, user):
+    (untitled,) = _create_downloads(user, 1)
+    titled = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18", title="Me at the zoo")
+    history_state.load()
+    assert not history_state.is_deleting
+    history_state.ask_delete(titled.id)
+    assert history_state.is_deleting
+    assert history_state.delete_id == titled.id
+    assert history_state.delete_title == "Me at the zoo"
+    # a download without a title is called by its URL
+    history_state.ask_delete(untitled.id)
+    assert history_state.delete_id == untitled.id
+    assert history_state.delete_title == TEST_URL
+    # nothing was deleted yet
+    assert downloads.count_for_user(user) == 2
+
+
+def test_ask_delete_does_not_ask_about_a_download_that_does_not_exist(history_state, user):
+    auth.create_user("other", "secret")
+    other = downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
+    history_state.load()
+    (created,) = _create_downloads(user, 1)
+    for download_id in (other.id, 42):
+        history_state.ask_delete(download_id)
+        assert not history_state.is_deleting
+        assert history_state.delete_title == ""
+    # the history is refreshed instead
+    assert history_state.entries == _entries([created])
+
+
+def test_ask_delete_signs_out_when_the_session_expired(auth_state, history_state, user):
+    (download,) = _create_downloads(user, 1)
+    history_state.load()
+    _expire_sessions()
+    history_state.ask_delete(download.id)
+    assert not auth_state.is_authenticated
+    assert not history_state.is_deleting
+    assert history_state.entries == []
+
+
+def test_cancel_delete_keeps_the_download(history_state, user):
+    (download,) = _create_downloads(user, 1)
+    history_state.load()
+    history_state.ask_delete(download.id)
+    history_state.cancel_delete()
+    assert not history_state.is_deleting
+    assert history_state.delete_id == 0
+    assert history_state.delete_title == ""
+    assert downloads.get(user, download.id) is not None
+    # the confirmation that comes after does nothing
+    history_state.confirm_delete()
+    assert downloads.get(user, download.id) is not None
+
+
 def test_check_session_accepts_a_valid_cookie(auth_state, user):
     auth_state.session_token = auth.create_session(user)
     auth_state.check_session()
@@ -207,6 +296,52 @@ def test_check_session_signs_out_when_the_session_expired(auth_state, user):
     assert not auth_state.is_authenticated
     assert auth_state.username == ""
     assert auth_state.session_token == ""
+
+
+def test_confirm_delete_deletes_the_download_and_its_file(history_state, user):
+    kept, deleted = _create_downloads(user, 2)
+    directory = downloads.get_download_dir(deleted.id)
+    directory.mkdir(parents=True)
+    (directory / "zoo.mp4").write_bytes(b"media")
+    history_state.load()
+    history_state.ask_delete(deleted.id)
+    history_state.confirm_delete()
+    assert not history_state.is_deleting
+    assert history_state.delete_title == ""
+    assert downloads.get(user, deleted.id) is None
+    assert not directory.exists()
+    assert history_state.entries == _entries([kept])
+    assert history_state.total == 1
+
+
+def test_confirm_delete_shows_the_last_page_that_has_downloads(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.next_page()
+    history_state.ask_delete(created[-1].id)
+    history_state.confirm_delete()
+    assert history_state.offset == 0
+    assert history_state.entries == _entries(created[:-1])
+    assert history_state.page_label == "1-20 of 20"
+    # and nothing, once the last download is deleted
+    for download in created[:-1]:
+        history_state.ask_delete(download.id)
+        history_state.confirm_delete()
+    assert history_state.offset == 0
+    assert history_state.entries == []
+    assert not history_state.has_entries
+
+
+def test_confirm_delete_signs_out_when_the_session_expired(auth_state, history_state, user):
+    (download,) = _create_downloads(user, 1)
+    history_state.load()
+    history_state.ask_delete(download.id)
+    _expire_sessions()
+    history_state.confirm_delete()
+    assert not auth_state.is_authenticated
+    assert not history_state.is_deleting
+    with db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM downloads").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("value", ["1", "on", "true", "True", " YES "])
@@ -372,6 +507,23 @@ def test_download_tells_the_kind_from_the_format(download_state, user, format_id
     assert download_state.download_error == ""
 
 
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (None, ""),
+        (0, "0s"),
+        (45, "45s"),
+        (60, "1m 00s"),
+        (65, "1m 05s"),
+        (3599, "59m 59s"),
+        (3600, "1h 00m"),
+        (7385, "2h 03m"),
+    ],
+)
+def test_duration_label(seconds, expected):
+    assert state._duration_label(seconds) == expected
+
+
 @pytest.mark.parametrize("kind", [ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO])
 def test_has_formats_with_the_formats_of_one_kind_only(download_state, kind):
     if kind == ytdlp.KIND_AUDIO:
@@ -379,6 +531,242 @@ def test_has_formats_with_the_formats_of_one_kind_only(download_state, kind):
     else:
         download_state.audio_formats = []
     assert download_state.has_formats
+
+
+def test_history_entry_describes_a_download_of_an_analyzed_format(user):
+    download = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "137", file_name="zoo")
+    assert state._history_entry(download) == HistoryEntry(
+        codec="",
+        completed_at=None,
+        created_at=download.created_at,
+        error="",
+        eta="",
+        expires_at=None,
+        file_name="zoo",
+        format="ID 137",
+        id=download.id,
+        kind="Video",
+        progress=0,
+        progress_label="",
+        quality="",
+        retain=False,
+        size="",
+        speed="",
+        started_at=None,
+        status=downloads.STATUS_QUEUED,
+        # the title is unknown
+        title=TEST_URL,
+        url=TEST_URL,
+    )
+
+
+def test_history_entry_describes_a_quick_download_of_the_audio(user):
+    entry = state._history_entry(_quick_download(ytdlp.KIND_AUDIO, format="mp3", quality="128k"))
+    assert (entry.kind, entry.codec, entry.format, entry.quality) == (
+        "Audio only",
+        "",
+        "MP3",
+        "128 kbps",
+    )
+
+
+def test_history_entry_describes_a_quick_download_of_the_video(user):
+    entry = state._history_entry(
+        _quick_download(ytdlp.KIND_VIDEO, codec="h264", format="mkv", quality="720p")
+    )
+    assert (entry.kind, entry.codec, entry.format, entry.quality) == (
+        "Video",
+        "H.264",
+        "MKV",
+        "720p",
+    )
+
+
+@pytest.mark.parametrize("kind", [ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO, "other"])
+def test_history_entry_shows_the_options_without_a_label_as_they_are(user, kind):
+    download = _quick_download(
+        ytdlp.KIND_VIDEO, codec="codec", format="format", kind=kind, quality="quality"
+    )
+    entry = state._history_entry(download)
+    assert entry.format == "format"
+    assert entry.quality == "quality"
+    assert entry.codec == ("" if kind == ytdlp.KIND_AUDIO else "codec")
+    assert entry.kind == {ytdlp.KIND_AUDIO: "Audio only", ytdlp.KIND_VIDEO: "Video"}.get(kind, kind)
+
+
+def test_history_entry_shows_the_progress_of_a_running_download(user):
+    download = _quick_download(
+        ytdlp.KIND_VIDEO,
+        eta_seconds=65,
+        progress_percent=42,
+        speed_bytes_per_second=1_600_000,
+        started_at=1,
+        status=downloads.STATUS_DOWNLOADING,
+    )
+    entry = state._history_entry(download)
+    assert (entry.progress, entry.progress_label) == (42, "42%")
+    assert (entry.speed, entry.eta) == ("1.6 MB/s", "1m 05s")
+    assert entry.started_at == 1
+    # nothing is known yet
+    unknown = state._history_entry(
+        _quick_download(ytdlp.KIND_VIDEO, status=downloads.STATUS_DOWNLOADING)
+    )
+    assert (unknown.progress, unknown.progress_label) == (0, "")
+    assert (unknown.speed, unknown.eta) == ("", "")
+    # the download did not start at all
+    started = state._history_entry(
+        _quick_download(ytdlp.KIND_VIDEO, progress_percent=0, status=downloads.STATUS_DOWNLOADING)
+    )
+    assert (started.progress, started.progress_label) == (0, "0%")
+
+
+def test_history_entry_shows_the_size_and_the_title_of_a_completed_download(user):
+    download = _quick_download(
+        ytdlp.KIND_VIDEO,
+        completed_at=3,
+        eta_seconds=7,
+        expires_at=4,
+        file_name="zoo.mp4",
+        file_size=3_100_000,
+        progress_percent=100,
+        speed_bytes_per_second=1000,
+        status=downloads.STATUS_COMPLETED,
+        title="Me at the zoo",
+    )
+    entry = state._history_entry(download)
+    assert entry.title == "Me at the zoo"
+    assert entry.size == "3.1 MB"
+    assert (entry.completed_at, entry.expires_at) == (3, 4)
+    assert (entry.progress, entry.progress_label) == (100, "100%")
+    # a download that is not running has no speed, and no time left
+    assert (entry.speed, entry.eta) == ("", "")
+
+
+def test_info_delete_deletes_the_download_and_opens_the_history(info_state, user):
+    (download,) = _create_downloads(user, 1)
+    directory = downloads.get_download_dir(download.id)
+    directory.mkdir(parents=True)
+    (directory / "zoo.mp4").write_bytes(b"media")
+    info_state.load()
+    event = info_state.delete()
+    assert event.handler.fn.__qualname__ == "_redirect"
+    assert f'"{state.HISTORY_ROUTE}"' in _arguments(event)
+    assert downloads.get(user, download.id) is None
+    assert not directory.exists()
+    assert info_state.entries == []
+
+
+def test_info_delete_does_nothing_on_another_page(info_state, user):
+    (download,) = _create_downloads(user, 1)
+    info_state.router = _router(state.HISTORY_ROUTE)
+    assert info_state.delete() is not None
+    assert downloads.get(user, download.id) is not None
+
+
+def test_info_delete_signs_out_when_the_session_expired(auth_state, info_state, user):
+    _create_downloads(user, 1)
+    info_state.load()
+    _expire_sessions()
+    assert info_state.delete() is None
+    assert not auth_state.is_authenticated
+    assert info_state.entries == []
+    with db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM downloads").fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{state.INFO_ROUTE}/2",
+        f"{state.INFO_ROUTE}/42",
+        f"{state.INFO_ROUTE}/first",
+        f"{state.INFO_ROUTE}/-1",
+        state.INFO_ROUTE,
+        f"/other{state.INFO_ROUTE}/1",
+    ],
+)
+def test_info_load_does_not_show_a_download_that_does_not_exist(info_state, user, path):
+    _create_downloads(user, 1)
+    auth.create_user("other", "secret")
+    # the second download
+    downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
+    info_state.router = _router(path)
+    assert not info_state.is_missing
+    info_state.load()
+    assert info_state.entries == []
+    assert info_state.is_loaded
+    assert info_state.is_missing
+
+
+@pytest.mark.parametrize("path", [f"{state.INFO_ROUTE}/1", f"{state.INFO_ROUTE}/1/"])
+def test_info_load_shows_the_download_and_schedules_a_refresh(info_state, user, path):
+    (download,) = _create_downloads(user, 1)
+    info_state.router = _router(path)
+    script = _arguments(info_state.load())
+    assert info_state.entries == _entries([download])
+    assert info_state.is_loaded
+    assert not info_state.is_missing
+    assert len(info_state._poll_id) == 16
+    assert info_state._poll_id in script
+    assert "setTimeout" in script
+    assert str(state.HISTORY_REFRESH_SECONDS * 1000) in script
+    assert "info_state.refresh" in script
+
+
+def test_info_load_signs_out_when_the_session_expired(auth_state, info_state, user):
+    _create_downloads(user, 1)
+    info_state.load()
+    _expire_sessions()
+    assert info_state.load() is None
+    assert not auth_state.is_authenticated
+    assert info_state.entries == []
+    assert not info_state.is_loaded
+    assert not info_state.is_missing
+
+
+def test_info_refresh_shows_the_changes_and_schedules_the_next_refresh(info_state, user):
+    (download,) = _create_downloads(user, 1)
+    info_state.load()
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = ?", (downloads.STATUS_DOWNLOADING,))
+    poll_id = info_state._poll_id
+    script = _arguments(info_state.refresh(poll_id))
+    assert info_state._poll_id == poll_id
+    assert poll_id in script
+    assert "info_state.refresh" in script
+    assert [entry.status for entry in info_state.entries] == [downloads.STATUS_DOWNLOADING]
+    # the download is deleted meanwhile, e.g. by another client
+    downloads.delete(user, download.id)
+    assert info_state.refresh(poll_id) is not None
+    assert info_state.is_missing
+
+
+def test_info_refresh_signs_out_when_the_session_expired(auth_state, info_state, user):
+    _create_downloads(user, 1)
+    info_state.load()
+    _expire_sessions()
+    assert info_state.refresh(info_state._poll_id) is None
+    assert not auth_state.is_authenticated
+    assert info_state.entries == []
+
+
+def test_info_refresh_stops_when_the_page_was_left_or_opened_again(info_state, user):
+    info_state.load()
+    _create_downloads(user, 1)
+    assert info_state.refresh("0" * 16) is None
+    info_state.router = _router(state.HISTORY_ROUTE)
+    assert info_state.refresh(info_state._poll_id) is None
+    assert info_state.entries == []
+
+
+def test_logout_forgets_the_download_of_the_info_page(auth_state, info_state, user):
+    _create_downloads(user, 1)
+    info_state.load()
+    poll_id = info_state._poll_id
+    auth_state.logout()
+    assert info_state.entries == []
+    assert not info_state.is_loaded
+    assert info_state.refresh(poll_id) is None
 
 
 @pytest.mark.parametrize(
@@ -506,7 +894,7 @@ def test_load_shows_the_most_recent_downloads(history_state, user):
     created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
     history_state.offset = state.HISTORY_PAGE_SIZE
     assert history_state.load() is not None
-    assert history_state.entries == created[: state.HISTORY_PAGE_SIZE]
+    assert history_state.entries == _entries(created[: state.HISTORY_PAGE_SIZE])
     assert history_state.offset == 0
     assert history_state.total == state.HISTORY_PAGE_SIZE + 1
     assert history_state.has_entries
@@ -520,7 +908,7 @@ def test_load_shows_the_downloads_of_the_user_only(history_state, user):
     downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
     (own,) = _create_downloads(user, 1)
     history_state.load()
-    assert history_state.entries == [own]
+    assert history_state.entries == _entries([own])
     assert history_state.total == 1
 
 
@@ -633,7 +1021,7 @@ def test_next_page_shows_the_older_downloads(history_state, user):
     created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
     history_state.load()
     history_state.next_page()
-    assert history_state.entries == created[state.HISTORY_PAGE_SIZE :]
+    assert history_state.entries == _entries(created[state.HISTORY_PAGE_SIZE :])
     assert history_state.offset == state.HISTORY_PAGE_SIZE
     assert history_state.has_previous_page
     assert not history_state.has_next_page
@@ -654,7 +1042,7 @@ def test_next_page_stays_on_the_last_page(history_state, user):
     created = _create_downloads(user, state.HISTORY_PAGE_SIZE)
     history_state.load()
     history_state.next_page()
-    assert history_state.entries == created
+    assert history_state.entries == _entries(created)
     assert history_state.offset == 0
 
 
@@ -663,7 +1051,7 @@ def test_previous_page_shows_the_more_recent_downloads(history_state, user):
     history_state.load()
     history_state.next_page()
     history_state.previous_page()
-    assert history_state.entries == created[: state.HISTORY_PAGE_SIZE]
+    assert history_state.entries == _entries(created[: state.HISTORY_PAGE_SIZE])
     assert history_state.offset == 0
 
 
@@ -671,7 +1059,7 @@ def test_previous_page_stays_on_the_first_page(history_state, user):
     created = _create_downloads(user, 2)
     history_state.load()
     history_state.previous_page()
-    assert history_state.entries == created
+    assert history_state.entries == _entries(created)
     assert history_state.offset == 0
 
 
@@ -698,7 +1086,7 @@ def test_refresh_shows_the_current_page(history_state, user):
     history_state.load()
     history_state.next_page()
     assert history_state.refresh(history_state._poll_id) is not None
-    assert history_state.entries == created[state.HISTORY_PAGE_SIZE :]
+    assert history_state.entries == _entries(created[state.HISTORY_PAGE_SIZE :])
     assert history_state.offset == state.HISTORY_PAGE_SIZE
 
 

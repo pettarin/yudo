@@ -4,11 +4,18 @@
 :license: GNU General Public License v3.0 (see the LICENSE file for details)
 """
 
+import json
+import re
+
 import reflex as rx
 
 from yudo import api, downloads, pages, state, ytdlp
 from yudo.app import app
-from yudo.state import DownloadState, HistoryState
+from yudo.state import DownloadState, HistoryState, InfoState
+
+# how a link that opens in another tab of the browser, or in the same one, is rendered
+BLANK_TARGET = 'target:(true ? "_blank" : "")'
+SAME_TARGET = 'target:(false ? "_blank" : "")'
 
 
 def _submit_handler(card: rx.Component) -> str:
@@ -29,9 +36,27 @@ def test_app_serves_the_history_page():
     assert app.router(state.HISTORY_ROUTE) == "history"
 
 
+def test_app_serves_the_info_page_of_every_download():
+    assert app.router(f"{state.INFO_ROUTE}/42") == "downloads/[download_id]"
+
+
 def test_app_serves_the_index_page():
     assert isinstance(app, rx.App)
     assert app.router("/") == "index"
+
+
+def test_delete_dialog_asks_to_confirm_the_deletion():
+    rendered = str(pages.delete_dialog())
+    assert (
+        "open:reflex___state____state__yudo___state____auth_state__yudo___state____history_state.is_deleting"
+        in rendered
+    )
+    assert "history_state.delete_title" in rendered
+    assert "Delete the download?" in rendered
+    # the Escape key cancels, like the button
+    assert rendered.count("history_state.cancel_delete") == 2
+    assert rendered.count("history_state.confirm_delete") == 1
+    assert rendered.index('"Cancel"') < rendered.index('"Delete"')
 
 
 def test_download_form_asks_for_the_format_only():
@@ -89,53 +114,27 @@ def test_header_shows_the_user_and_the_sign_out_button():
     assert "Sign out" in rendered
 
 
-def test_history_item_shows_the_details_of_the_download():
-    rendered = str(pages.history_item(HistoryState.entries[0]))
-    for field in ("created_at", "error", "expires_at", "file_name", "kind", "retain", "status"):
-        assert f'["{field}"]' in rendered
-    assert rendered.count("toLocaleString()") == 2
-    assert "Audio only" in rendered
-    assert "Video" in rendered
-    assert "Requested" in rendered
-    assert "The file is retained" in rendered
-    assert "The file is deleted" in rendered
-    assert "The file was deleted" in rendered
-    assert "Completed" in rendered
-
-
-def test_history_item_shows_the_button_that_downloads_the_file():
-    rendered = str(pages.history_item(HistoryState.entries[0]))
-    assert '"Download"' in rendered
+def test_history_actions_shows_the_buttons_that_download_and_delete():
+    rendered = str(pages.history_actions(HistoryState.entries[0]))
     assert "history_state.download_file" in rendered
-    assert '["download_id"] : ' in rendered
+    assert "history_state.ask_delete" in rendered
+    assert rendered.count('["download_id"] : ') == 2
+    # only a completed download has a file, and every download can be deleted
+    assert re.search(r'disabled:!\(\(.*?\["status"\].*? === "completed"', rendered)
+    assert rendered.count("disabled:") == 2
+    assert "disabled:false" in rendered
+    assert rendered.index("disabled:!") < rendered.index("disabled:false")
+
+
+def test_history_actions_shows_the_links_to_the_video_and_to_the_details():
+    rendered = str(pages.history_actions(HistoryState.entries[0]))
+    # the video opens in another tab, the details in the same one
+    assert rendered.count(BLANK_TARGET) == 1
+    assert rendered.count(SAME_TARGET) == 1
+    assert BLANK_TARGET + ",to:" in rendered
+    assert '?.["url"]}' in rendered
+    assert f'{SAME_TARGET},to:("{state.INFO_ROUTE}/"+' in rendered
     assert '["id"]' in rendered
-    completed = rendered.index('JSON.stringify("completed")')
-    expired = rendered.index('JSON.stringify("expired")')
-    assert completed < rendered.index("history_state.download_file") < expired
-
-
-def test_history_item_shows_the_options_of_a_quick_download():
-    rendered = str(pages.history_item(HistoryState.entries[0]))
-    # a quick download has no format chosen after an analysis
-    assert '?.["format_id"]?.valueOf?.() === ""' in rendered
-    for field in ("codec", "format", "quality"):
-        assert f'["{field}"]' in rendered
-    for labels in (
-        pages.AUDIO_FORMAT_LABELS,
-        pages.AUDIO_QUALITY_LABELS,
-        pages.VIDEO_CODEC_LABELS,
-        pages.VIDEO_FORMAT_LABELS,
-        pages.VIDEO_QUALITY_LABELS,
-    ):
-        for option, label in labels.items():
-            assert f'case JSON.stringify("{option}"):  return ("{label}")' in rendered
-
-
-def test_history_item_shows_the_title_or_the_url_as_a_link_to_the_video():
-    rendered = str(pages.history_item(HistoryState.entries[0]))
-    assert '["title"]' in rendered
-    assert rendered.count('["url"]') == 2
-    assert "_blank" in rendered
 
 
 def test_history_loads_the_downloads_when_it_is_shown():
@@ -156,6 +155,50 @@ def test_history_page_shows_the_dialog_or_the_history():
     assert "history_state.entries" in rendered
 
 
+def test_history_row_shows_the_download():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    for field in (
+        "codec",
+        "created_at",
+        "error",
+        "eta",
+        "expires_at",
+        "format",
+        "id",
+        "kind",
+        "progress",
+        "progress_label",
+        "quality",
+        "retain",
+        "size",
+        "speed",
+        "status",
+        "title",
+        "url",
+    ):
+        assert f'["{field}"]' in rendered
+    assert rendered.count("toLocaleString()") == 2
+    assert "The file is kept forever" in rendered
+    assert "The file is deleted " in rendered
+    assert "RadixThemesProgress" in rendered
+    assert json.dumps(pages.MISSING) in rendered
+    # the rows are told apart by their downloads, while they move
+    assert "key:" in rendered
+
+
+def test_history_row_shows_the_title_that_downloads_the_file_once_completed():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    assert rendered.count('["title"]') == 2
+    link = rendered.index('to:"#"')
+    assert rendered.index('"completed"') < link
+    handler = rendered.index("history_state.download_file")
+    assert handler < link
+    assert '["preventDefault"] : true' in rendered[handler:link]
+    # the title does not open the video: only its action does
+    assert rendered.count(BLANK_TARGET) == 1
+    assert link < rendered.index(BLANK_TARGET)
+
+
 def test_history_shows_the_buttons_that_change_the_page():
     rendered = str(pages.history())
     assert "history_state.has_previous_page" in rendered
@@ -165,6 +208,28 @@ def test_history_shows_the_buttons_that_change_the_page():
     assert "history_state.next_page" in rendered
     assert "Newer" in rendered
     assert "Older" in rendered
+
+
+def test_history_shows_the_table_of_the_downloads_and_the_dialog():
+    rendered = str(pages.history())
+    assert "RadixThemesTable.Root" in rendered
+    headers = (
+        "Video",
+        "Status",
+        "Speed",
+        "ETA",
+        "Type",
+        "Quality",
+        "Codec / Format",
+        "File Size",
+        "Requested",
+        "Actions",
+    )
+    positions = [rendered.index(f'"{header}"') for header in headers]
+    assert positions == sorted(positions)
+    assert rendered.count("RadixThemesTable.ColumnHeaderCell") == len(headers)
+    assert "RadixThemesAlertDialog.Root" in rendered
+    assert "history_state.is_deleting" in rendered
 
 
 def test_history_shows_the_user_and_the_buttons_of_the_header():
@@ -211,6 +276,95 @@ def test_index_shows_the_dialog_or_the_home_view():
     assert "Sign out" in rendered
 
 
+def test_info_card_shows_the_buttons_that_download_and_delete():
+    rendered = str(pages.info_card(InfoState.entries[0]))
+    assert "history_state.download_file" in rendered
+    assert '["download_id"] : ' in rendered
+    assert '"Download"' in rendered
+    assert "RadixThemesAlertDialog.Trigger" in rendered
+    assert "Delete the download?" in rendered
+    assert rendered.count("info_state.delete") == 1
+    assert rendered.index('"Cancel"') < rendered.index("info_state.delete")
+
+
+def test_info_card_shows_the_details_of_the_download():
+    rendered = str(pages.info_card(InfoState.entries[0]))
+    for label in (
+        "Progress",
+        "Speed",
+        "ETA",
+        "Original URL",
+        "Type",
+        "Codec",
+        "Format",
+        "Quality",
+        "File name",
+        "File size",
+        "Queued at",
+        "Started at",
+        "Completed at",
+        "Failed at",
+        "File kept",
+    ):
+        assert f'"{label}"' in rendered
+    for field in (
+        "codec",
+        "completed_at",
+        "created_at",
+        "error",
+        "eta",
+        "expires_at",
+        "file_name",
+        "format",
+        "id",
+        "kind",
+        "progress",
+        "progress_label",
+        "quality",
+        "retain",
+        "size",
+        "speed",
+        "started_at",
+        "status",
+        "title",
+        "url",
+    ):
+        assert f'["{field}"]' in rendered
+    assert rendered.count("toLocaleString()") == 4
+    assert rendered.count(BLANK_TARGET) == 1
+    for retention in ("Forever", "Until ", "For 1 hour after the download", "No: it was deleted"):
+        assert retention in rendered
+    assert 'role:"alert"' in rendered
+
+
+def test_info_loads_the_download_when_it_is_shown():
+    view = pages.info()
+    (stack,) = view.children
+    assert "InfoState.load" in str(stack.event_triggers["on_mount"])
+    rendered = str(view)
+    assert "info_state.entries" in rendered
+    assert "info_state.is_missing" in rendered
+    assert "This download does not exist" in rendered
+
+
+def test_info_page_shows_the_dialog_or_the_download():
+    rendered = str(pages.info_page())
+    assert "is_hydrated" in rendered
+    assert "auth_state.is_authenticated" in rendered
+    assert "Sign in" in rendered
+    assert "info_state.entries" in rendered
+
+
+def test_info_shows_the_links_to_the_history_and_to_the_home_view():
+    rendered = str(pages.info())
+    assert "auth_state.username" in rendered
+    assert "New download" in rendered
+    assert f'["path"] : "{state.HOME_ROUTE}"' in rendered
+    assert f'to:"{state.HISTORY_ROUTE}"' in rendered
+    assert "LucideArrowLeft" in rendered
+    assert "Sign out" in rendered
+
+
 def test_login_dialog_asks_for_the_username_and_the_password():
     rendered = str(pages.login_dialog())
     assert 'name:"username"' in rendered
@@ -218,6 +372,15 @@ def test_login_dialog_asks_for_the_username_and_the_password():
     assert 'type:"password"' in rendered
     assert "onSubmit" in rendered
     assert "auth_state.error" in rendered
+
+
+def test_progress_shows_the_bar_or_the_status_while_the_percentage_is_unknown():
+    rendered = str(pages.progress(HistoryState.entries[0]))
+    assert "RadixThemesProgress" in rendered
+    assert '["progress"]' in rendered
+    assert '["progress_label"]' in rendered
+    assert '"Downloading"' in rendered
+    assert rendered.index("RadixThemesProgress") < rendered.index('"Downloading"')
 
 
 def test_request_form_asks_for_the_file_name_and_the_retention():
