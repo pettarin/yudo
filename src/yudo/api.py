@@ -38,8 +38,10 @@ INVALID_DOWNLOAD_ERROR = (
 )
 INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" string.'
 INVALID_PAGINATION_ERROR = 'The "limit" and "offset" query parameters must be integers.'
+INVALID_RETAIN_ERROR = 'The body must be a JSON object with the "retain" boolean only.'
 INVALID_TOKEN_ERROR = "Missing, invalid, or expired token."
 LIMIT_PARAM = "limit"
+NOT_RETAINABLE_ERROR = 'The retention of the download cannot be changed: its status is "{status}".'
 NO_FILE_ERROR = 'The download has no file: its status is "{status}".'
 NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 OCTET_STREAM = "application/octet-stream"
@@ -136,6 +138,37 @@ class DownloadEndpoint(HTTPEndpoint):
                 the download does not exist or it is the one of another user.
         """
         download = downloads.get(require_user(request), request.path_params["download_id"])
+        if download is None:
+            raise HTTPException(status_code=404, detail=UNKNOWN_DOWNLOAD_ERROR)
+        return JSONResponse(_download_json(download), headers=NO_STORE_HEADERS)
+
+    async def patch(self, request: Request) -> JSONResponse:
+        """Change whether the file of a download is retained, instead of deleted after 1 hour.
+
+        Args:
+            request: The request, with the identifier of the download in its path,
+                and a JSON object with the ``retain`` boolean as its body.
+
+        Returns:
+            The download, after the change.
+
+        Raises:
+            HTTPException: With status 400 if the body is malformed, 401 if the token
+                is not valid, 404 if the download does not exist or it is the one
+                of another user, or 409 if the download failed or its file was deleted.
+        """
+        username = require_user(request)
+        body = await _get_json_object(request, INVALID_RETAIN_ERROR)
+        if set(body) != {"retain"} or not isinstance(body["retain"], bool):
+            raise HTTPException(status_code=400, detail=INVALID_RETAIN_ERROR)
+        try:
+            download = downloads.set_retain(
+                username, request.path_params["download_id"], body["retain"]
+            )
+        except downloads.NotRetainableError as err:
+            raise HTTPException(
+                status_code=409, detail=NOT_RETAINABLE_ERROR.format(status=err.status)
+            ) from err
         if download is None:
             raise HTTPException(status_code=404, detail=UNKNOWN_DOWNLOAD_ERROR)
         return JSONResponse(_download_json(download), headers=NO_STORE_HEADERS)

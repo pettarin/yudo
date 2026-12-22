@@ -60,6 +60,8 @@ STATUS_EXPIRED = "expired"
 STATUS_FAILED = "failed"
 STATUS_QUEUED = "queued"
 UNEXPECTED_ERROR = "The download failed for an unexpected error."
+# a download in these statuses has no file to retain, and will not have one
+UNRETAINABLE_STATUSES = frozenset({STATUS_EXPIRED, STATUS_FAILED})
 VALID_STATUSES = frozenset(
     {STATUS_COMPLETED, STATUS_DOWNLOADING, STATUS_EXPIRED, STATUS_FAILED, STATUS_QUEUED}
 )
@@ -132,6 +134,23 @@ class Download:
     title: str
     url: str
     username: str
+
+
+class NotRetainableError(Exception):
+    """Raised when the retention of a download that has no file anymore is changed.
+
+    Attributes:
+        status: The status of the download: ``failed`` or ``expired``.
+    """
+
+    def __init__(self, status: str) -> None:
+        """Create the error.
+
+        Args:
+            status: The status of the download.
+        """
+        super().__init__(f"The retention of a download cannot be changed when it is {status}.")
+        self.status = status
 
 
 def _from_row(row: tuple[Any, ...]) -> Download:
@@ -542,12 +561,12 @@ def run(download_id: int) -> None:
     with db.connect() as connection:
         row = connection.execute(
             "UPDATE downloads SET status = ?, started_at = ? WHERE id = ? AND status = ? "
-            "RETURNING url, kind, format_id, file_name, retain, codec, format, quality",
+            "RETURNING url, kind, format_id, file_name, codec, format, quality",
             (STATUS_DOWNLOADING, int(time.time()), download_id, STATUS_QUEUED),
         ).fetchone()
     if row is None:
         return
-    url, kind, format_id, file_name, retain, codec, format, quality = row
+    url, kind, format_id, file_name, codec, format, quality = row
     directory = get_download_dir(download_id)
     on_progress = _progress_recorder(download_id)
     try:
@@ -580,7 +599,9 @@ def run(download_id: int) -> None:
     with db.connect() as connection:
         updated = connection.execute(
             "UPDATE downloads SET status = ?, file_name = ?, file_size = ?, completed_at = ?, "
-            "expires_at = ?, eta_seconds = NULL, progress_percent = 100, "
+            # whether to retain the file is read now: the user can change it while the download runs
+            "expires_at = CASE WHEN retain THEN NULL ELSE ? END, "
+            "eta_seconds = NULL, progress_percent = 100, "
             "speed_bytes_per_second = NULL, "
             "title = CASE WHEN ? != '' THEN ? ELSE title END WHERE id = ?",
             (
@@ -588,7 +609,7 @@ def run(download_id: int) -> None:
                 downloaded.path.name,
                 file_size,
                 now,
-                None if retain else now + RETENTION_SECONDS,
+                now + RETENTION_SECONDS,
                 downloaded.title,
                 downloaded.title,
                 download_id,
@@ -612,6 +633,49 @@ async def run_housekeeping() -> None:
         except Exception:
             logger.exception("Cannot delete the expired downloads")
         await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+
+
+def set_retain(username: str, download_id: int, retain: bool) -> Download | None:
+    """Change whether the file of a download of a user is retained.
+
+    The file of a completed download that is not retained anymore is deleted
+    1 hour after this change, not after the download completed.
+    Nothing changes if the download is retained, or not, already.
+
+    Args:
+        username: The user.
+        download_id: The identifier of the download.
+        retain: Whether the file is retained, instead of being deleted after 1 hour.
+
+    Returns:
+        The download after the change, or None if it does not exist,
+        or it is the one of another user.
+
+    Raises:
+        NotRetainableError: If the download failed, or its file was deleted already.
+    """
+    with db.connect() as connection:
+        connection.execute(
+            # the values on the right are the ones before the change
+            "UPDATE downloads SET expires_at = CASE WHEN retain = ? THEN expires_at "
+            "WHEN status = ? AND NOT ? THEN ? ELSE NULL END, retain = ? "
+            "WHERE id = ? AND user_id = (SELECT id FROM users WHERE username = ?) "
+            "AND status NOT IN (?, ?)",
+            (
+                retain,
+                STATUS_COMPLETED,
+                retain,
+                int(time.time()) + RETENTION_SECONDS,
+                retain,
+                download_id,
+                username,
+                *sorted(UNRETAINABLE_STATUSES),
+            ),
+        )
+    download = get(username, download_id)
+    if download is not None and download.status in UNRETAINABLE_STATUSES:
+        raise NotRetainableError(download.status)
+    return download
 
 
 def start(download_id: int) -> threading.Thread:

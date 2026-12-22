@@ -643,6 +643,24 @@ def test_run_records_the_progress_of_the_download(user, mocker):
     assert completed.speed_bytes_per_second is None
 
 
+@pytest.mark.parametrize("retain", [False, True])
+def test_run_retains_the_file_as_the_user_asks_while_the_download_runs(user, mocker, retain):
+    def change_then_download(*args):
+        *_, directory, _file_name, _on_progress = args
+        assert downloads.set_retain(user, int(directory.name), retain).retain is retain
+        return _fake_download()(*args)
+
+    mocker.patch.object(ytdlp, "download", side_effect=change_then_download)
+    download = _create(user, retain=not retain)
+    downloads.run(download.id)
+    completed = downloads.get(user, download.id)
+    assert completed.status == downloads.STATUS_COMPLETED
+    assert completed.retain is retain
+    assert completed.expires_at == (
+        None if retain else completed.completed_at + downloads.RETENTION_SECONDS
+    )
+
+
 def test_run_stops_a_download_deleted_while_it_runs(user, mocker, caplog):
     def delete_then_report(url, kind, format_id, directory, file_name, on_progress):
         directory.mkdir(parents=True)
@@ -662,6 +680,89 @@ def test_run_stops_a_download_deleted_while_it_runs(user, mocker, caplog):
     assert not downloads.get_download_dir(download.id).exists()
     # a deletion is not an error
     assert caplog.records == []
+
+
+@pytest.mark.parametrize("status", [downloads.STATUS_QUEUED, downloads.STATUS_DOWNLOADING])
+def test_set_retain_changes_a_download_that_did_not_complete_yet(user, status):
+    download = _create(user)
+    _set(download.id, status=status)
+    for retain in (True, False):
+        changed = downloads.set_retain(user, download.id, retain)
+        assert changed == downloads.get(user, download.id)
+        assert changed.retain is retain
+        assert changed.status == status
+        # the file expires after the download completes
+        assert changed.expires_at is None
+
+
+def test_set_retain_changes_nothing_if_the_download_is_retained_or_not_already(user):
+    expiring = _create(user)
+    retained = _create(user, retain=True)
+    _set(expiring.id, status=downloads.STATUS_COMPLETED, expires_at=12345)
+    _set(retained.id, status=downloads.STATUS_COMPLETED)
+    # asking again does not give the file another hour
+    assert downloads.set_retain(user, expiring.id, False).expires_at == 12345
+    assert downloads.get(user, expiring.id).retain is False
+    again = downloads.set_retain(user, retained.id, True)
+    assert again.retain is True
+    assert again.expires_at is None
+
+
+def test_set_retain_does_not_change_a_missing_download(user):
+    assert downloads.set_retain(user, 42, True) is None
+    assert downloads.set_retain("nobody", 42, True) is None
+
+
+def test_set_retain_does_not_change_the_download_of_another_user(user, other_user):
+    download = _create(other_user)
+    _set(download.id, status=downloads.STATUS_COMPLETED, expires_at=12345)
+    assert downloads.set_retain(user, download.id, True) is None
+    unchanged = downloads.get(other_user, download.id)
+    assert unchanged.retain is False
+    assert unchanged.expires_at == 12345
+
+
+def test_set_retain_expires_the_file_1_hour_after_the_change(user):
+    download = _create(user, retain=True)
+    path = _write_file(download.id)
+    # the download completed long ago
+    _set(download.id, status=downloads.STATUS_COMPLETED, completed_at=1000)
+    before = int(time.time())
+    changed = downloads.set_retain(user, download.id, False)
+    assert changed.retain is False
+    assert (
+        before + downloads.RETENTION_SECONDS
+        <= changed.expires_at
+        <= int(time.time()) + downloads.RETENTION_SECONDS
+    )
+    assert downloads.delete_expired() == 0
+    assert path.is_file()
+    assert downloads.delete_expired(now=changed.expires_at + 1) == 1
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("status", [downloads.STATUS_EXPIRED, downloads.STATUS_FAILED])
+def test_set_retain_rejects_a_download_that_has_no_file_anymore(user, status):
+    download = _create(user)
+    _set(download.id, status=status, expires_at=12345)
+    with pytest.raises(downloads.NotRetainableError, match=status) as error:
+        downloads.set_retain(user, download.id, True)
+    assert error.value.status == status
+    unchanged = downloads.get(user, download.id)
+    assert unchanged.retain is False
+    assert unchanged.expires_at == 12345
+
+
+def test_set_retain_retains_the_file_of_a_completed_download(user):
+    download = _create(user)
+    path = _write_file(download.id)
+    _set(download.id, status=downloads.STATUS_COMPLETED, expires_at=12345)
+    changed = downloads.set_retain(user, download.id, True)
+    assert changed.retain is True
+    assert changed.expires_at is None
+    assert changed.status == downloads.STATUS_COMPLETED
+    assert downloads.delete_expired(now=10**12) == 0
+    assert path.is_file()
 
 
 def test_start_queues_the_downloads_beyond_the_maximum(user, mocker):

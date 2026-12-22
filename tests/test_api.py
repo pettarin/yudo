@@ -821,6 +821,92 @@ def test_list_formats_requires_a_token(client, user, fake_ytdlp):
     assert fake_ytdlp.calls == []
 
 
+def test_patch_download_changes_whether_the_file_is_retained(client, headers, user):
+    download = _complete(user)
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET expires_at = 12345")
+    response = client.patch(
+        f"{DOWNLOADS_URL}/{download.id}", json={"retain": True}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == NO_STORE
+    body = response.json()
+    assert "username" not in body
+    assert body["id"] == download.id
+    assert body["retain"] is True
+    assert body["expires_at"] is None
+    assert downloads.get(user, download.id).retain is True
+    response = client.patch(
+        f"{DOWNLOADS_URL}/{download.id}", json={"retain": False}, headers=headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["retain"] is False
+    # the file is deleted 1 hour after the change
+    assert body["expires_at"] > 12345
+    assert body == client.get(f"{DOWNLOADS_URL}/{download.id}", headers=headers).json()
+
+
+def test_patch_download_does_not_change_a_missing_download(client, headers):
+    response = client.patch(f"{DOWNLOADS_URL}/42", json={"retain": True}, headers=headers)
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+
+
+def test_patch_download_does_not_change_the_download_of_another_user(client, headers, other_user):
+    download = _complete(other_user)
+    response = client.patch(
+        f"{DOWNLOADS_URL}/{download.id}", json={"retain": True}, headers=headers
+    )
+    assert response.status_code == 404
+    assert response.json() == {"error": api.UNKNOWN_DOWNLOAD_ERROR}
+    assert downloads.get(other_user, download.id).retain is False
+
+
+@pytest.mark.parametrize("status", [downloads.STATUS_EXPIRED, downloads.STATUS_FAILED])
+def test_patch_download_rejects_a_download_that_has_no_file_anymore(client, headers, user, status):
+    download = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "18")
+    _set_download(download.id, status)
+    response = client.patch(
+        f"{DOWNLOADS_URL}/{download.id}", json={"retain": True}, headers=headers
+    )
+    assert response.status_code == 409
+    assert response.json() == {"error": api.NOT_RETAINABLE_ERROR.format(status=status)}
+    assert downloads.get(user, download.id).retain is False
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"not JSON",
+        b"[]",
+        b"null",
+        b"true",
+        b"{}",
+        b'{"retain": "yes"}',
+        b'{"retain": 1}',
+        b'{"retain": null}',
+        b'{"retain": true, "title": "Another title"}',
+        b'{"retained": true}',
+    ],
+)
+def test_patch_download_rejects_a_malformed_body(client, headers, user, content):
+    download = _complete(user)
+    response = client.patch(f"{DOWNLOADS_URL}/{download.id}", content=content, headers=headers)
+    assert response.status_code == 400
+    assert response.json() == {"error": api.INVALID_RETAIN_ERROR}
+    assert downloads.get(user, download.id).retain is False
+
+
+def test_patch_download_requires_a_token(client, user):
+    download = _complete(user)
+    response = client.patch(f"{DOWNLOADS_URL}/{download.id}", json={"retain": True})
+    assert response.status_code == 401
+    assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
+    assert downloads.get(user, download.id).retain is False
+
+
 @pytest.mark.parametrize("scheme", ["Bearer", "bearer", "BEARER"])
 def test_require_user_accepts_a_valid_token(user, scheme):
     token = auth.create_session(user)

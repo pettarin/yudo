@@ -677,6 +677,7 @@ def test_has_formats_with_the_formats_of_one_kind_only(download_state, kind):
 def test_history_entry_describes_a_download_of_an_analyzed_format(user):
     download = downloads.create(user, TEST_URL, ytdlp.KIND_VIDEO, "137", file_name="zoo")
     assert state._history_entry(download) == HistoryEntry(
+        can_retain=True,
         codec="",
         completed_at=None,
         created_at=download.created_at,
@@ -807,6 +808,66 @@ def test_history_entry_shows_the_size_and_the_title_of_a_completed_download(user
     assert (entry.progress, entry.progress_label) == (100, "100%")
     # a download that is not running has no speed, and no time left
     assert (entry.speed, entry.eta) == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (downloads.STATUS_COMPLETED, True),
+        (downloads.STATUS_DOWNLOADING, True),
+        (downloads.STATUS_EXPIRED, False),
+        (downloads.STATUS_FAILED, False),
+        (downloads.STATUS_QUEUED, True),
+    ],
+)
+def test_history_entry_tells_whether_the_retention_can_be_changed(user, status, expected):
+    entry = state._history_entry(_quick_download(ytdlp.KIND_VIDEO, status=status))
+    assert entry.can_retain is expected
+
+
+def test_history_set_retain_changes_the_retention_and_shows_it(history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    assert history_state.entries[0].retain is False
+    history_state.set_retain(download.id, True)
+    assert downloads.get(user, download.id).retain is True
+    assert history_state.entries[0].retain is True
+    assert history_state.entries[0].expires_at is None
+    history_state.set_retain(download.id, False)
+    assert downloads.get(user, download.id).retain is False
+    assert history_state.entries[0].retain is False
+    # the file is deleted 1 hour after the change
+    assert history_state.entries[0].expires_at is not None
+
+
+def test_history_set_retain_ignores_a_download_that_cannot_be_changed(history_state, user):
+    (own,) = _create_downloads(user, 1)
+    auth.create_user("other", "secret")
+    other = _complete_download("other")
+    history_state.load()
+    # the download failed meanwhile: the history shows it
+    with db.connect() as connection:
+        connection.execute(
+            "UPDATE downloads SET status = ? WHERE id = ?", (downloads.STATUS_FAILED, own.id)
+        )
+    history_state.set_retain(own.id, True)
+    assert downloads.get(user, own.id).retain is False
+    assert history_state.entries[0].status == downloads.STATUS_FAILED
+    assert history_state.entries[0].can_retain is False
+    for download_id in (other.id, 42):
+        history_state.set_retain(download_id, True)
+    assert downloads.get("other", other.id).retain is False
+
+
+def test_history_set_retain_signs_out_when_the_session_expired(auth_state, history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    _expire_sessions()
+    history_state.set_retain(download.id, True)
+    assert not auth_state.is_authenticated
+    assert history_state.entries == []
+    with db.connect() as connection:
+        assert connection.execute("SELECT retain FROM downloads").fetchone() == (0,)
 
 
 def test_info_delete_deletes_the_download_and_opens_the_history(info_state, user):

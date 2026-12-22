@@ -32,7 +32,7 @@ and to download it, as a video file or as an audio-only file.
   a video format without audio gets the best audio track added
 - Optional name for the output file of every download
 - Automatic deletion of the downloaded files after about 1 hour,
-  unless marked as "to be retained"
+  unless marked as "to be retained": a choice that can be changed later, in the history
 - Download history, as a table with the most recent download first, refreshed while
   the page is open: the status of each download (queued, downloading, completed, failed,
   or expired), and the progress, the speed, and the time left of the running ones
@@ -42,7 +42,7 @@ and to download it, as a video file or as an audio-only file.
 - Selection of several downloads in the history, to save their files or to delete them at once
 - REST API, beneath the Web application, to get a token, list the formats of a URL,
   start a download, check its status and its progress, list the downloads by status,
-  one page at a time, fetch the downloaded files, and delete the downloads
+  one page at a time, fetch the downloaded files, retain them or not, and delete the downloads
   (see [Development](docs/DEVELOPMENT.md#rest-api))
 
 

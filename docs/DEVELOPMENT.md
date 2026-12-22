@@ -149,6 +149,9 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 - Unless the download is marked as "to be retained", its file is deleted 1 hour
   after the download completed, and its status becomes `expired`:
   a task of the backend looks for the expired files every minute.
+- Whether a download is retained can be changed later, while the download is queued or running,
+  and for as long as it has its file: not once it failed, or its file was deleted.
+  A file that is not retained anymore is deleted 1 hour after the change.
 - A download interrupted by a restart of the application is marked as `failed`
   when the application starts again.
 - Deleting a download removes its row and its files, whatever its status. A queued download
@@ -162,6 +165,8 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   The first column is the identifier of the download; the title of the video is cut
   after 80 characters; the codec, the format, and the quality share a column, which shows
   the ones that the download has. The times are shown in the time zone of the browser.
+- The checkbox of the "Retain" column tells whether the file of the download is retained,
+  and changes it: it is disabled for the downloads that have no file anymore.
 - The title of a completed download, and the first icon of its row, save its file,
   until the file is deleted: the backend checks the session and the download,
   then the browser asks the REST API for the file, authenticated by the session cookie.
@@ -231,6 +236,12 @@ $ curl 'http://localhost:8000/api/v1/downloads?status=completed,failed&limit=20&
 # Save the file of a completed download, with the name that the server gives it
 $ curl -OJ http://localhost:8000/api/v1/downloads/1/file -H 'Authorization: Bearer <token>'
 
+# Retain the file of a download, instead of deleting it after 1 hour (or the opposite)
+$ curl -X PATCH http://localhost:8000/api/v1/downloads/1 \
+       -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+       -d '{"retain": true}'
+{"id":1,"retain":true,"expires_at":null,...}
+
 # Delete a download and its file: if the download is running, it stops
 $ curl -X DELETE http://localhost:8000/api/v1/downloads/1 -H 'Authorization: Bearer <token>'
 
@@ -247,6 +258,7 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 | `POST /api/v1/downloads` | JSON object with the `url` and `kind` (`video` or `audio`) strings; either the `format_id` string, to download a listed format, or the optional `codec` (default: `auto`), `format` (default: `auto`), and `quality` (default: `best`) strings, for a quick download; and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
 | `GET /api/v1/downloads` | Optional query parameters: `status` (one or more statuses, repeated or separated by commas), `limit` (at least 1; default: no limit), and `offset` (default: 0) | `200`, with the `downloads` of the user in the statuses, the most recent first, their `total` number, and the `limit` (`null` if none) and the `offset` of the request; `400` if a query parameter is not valid |
 | `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
+| `PATCH /api/v1/downloads/{id}` | JSON object with the `retain` boolean only | `200`, with the download after the change: the file of a `completed` download that is not retained anymore expires 1 hour after the change; `400` if the body is malformed; `404` if the download does not exist or it is the one of another user; `409` if the download is `failed` or `expired` |
 | `DELETE /api/v1/downloads/{id}` | | `204`, and the download and its file are deleted, whatever the status of the download: a running download stops; `404` if the download does not exist or it is the one of another user |
 | `GET /api/v1/downloads/{id}/file` | Optional `Range` header, to get a part of the file | `200` with the file, as an attachment with its name, or `206` with the part; `404` if the download does not exist or it is the one of another user; `409` if the download is not `completed`; `410` if the file was deleted |
 

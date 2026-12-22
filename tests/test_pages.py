@@ -155,9 +155,26 @@ def test_history_page_shows_the_dialog_or_the_history():
     assert "history_state.entries" in rendered
 
 
+def test_history_row_shows_the_checkbox_that_retains_the_file():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    label = rendered.index('"aria-label":"Keep the file forever"')
+    # up to the cell of the actions
+    checkbox = rendered[label : rendered.index("RadixThemesTable.Cell", label)]
+    assert '?.["retain"]' in checkbox
+    # not for a download that has no file anymore
+    assert "disabled:!(" in checkbox
+    assert '?.["can_retain"]' in checkbox
+    assert "history_state.set_retain" in checkbox
+    assert '["download_id"] : ' in checkbox
+    assert '["retain"] : _ev_0' in checkbox
+    # after the size of the file, and before the actions
+    assert rendered.index('?.["size"]') < label < rendered.index('"aria-label":"Download the file"')
+
+
 def test_history_row_shows_the_checkbox_that_selects_the_download():
     rendered = str(pages.history_row(HistoryState.entries[0]))
-    assert rendered.count("RadixThemesCheckbox") == 1
+    # the other checkbox retains the file
+    assert rendered.count("RadixThemesCheckbox") == 2
     assert '"aria-label":"Select the download"' in rendered
     assert "checked:" in rendered
     assert '?.["is_selected"]' in rendered
@@ -189,6 +206,7 @@ def test_history_row_shows_the_codec_the_format_and_the_quality_in_one_cell():
 def test_history_row_shows_the_download():
     rendered = str(pages.history_row(HistoryState.entries[0]))
     for field in (
+        "can_retain",
         "codec",
         "error",
         "eta",
@@ -221,6 +239,15 @@ def test_history_row_shows_the_download():
     assert json.dumps(pages.MISSING) in rendered
     # the rows are told apart by their downloads, while they move
     assert "key:" in rendered
+
+
+def test_history_row_shows_the_speed_and_the_time_left_at_the_end():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    last_action = rendered.index('"aria-label":"Delete the download"')
+    assert last_action < rendered.index('?.["speed"]') < rendered.index('?.["eta"]')
+    assert rendered.rindex("RadixThemesTable.Cell") == rendered.rindex(
+        "RadixThemesTable.Cell", 0, rendered.index('?.["eta"]')
+    )
 
 
 def test_history_row_shows_the_title_that_downloads_the_file_once_completed():
@@ -326,12 +353,13 @@ def test_history_shows_the_table_of_the_downloads_and_the_dialog():
         "ID",
         "Video",
         "Status",
-        "Speed",
-        "ETA",
         "Type",
         "Codec / Format / Quality",
         "File Size",
+        "Retain",
         "Actions",
+        "Speed",
+        "ETA",
     )
     positions = [rendered.index(f'"{header}"') for header in headers]
     assert positions == sorted(positions)

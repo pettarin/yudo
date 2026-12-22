@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -60,6 +61,8 @@ class HistoryEntry:
     """A download, as the history and the page of its details show it.
 
     Attributes:
+        can_retain: Whether the user can change whether the file is retained:
+            not if the download failed, or its file was deleted already.
         codec: The preferred codec of the video, for a quick download of a video.
         completed_at: When the download completed or failed, in seconds since the epoch.
         created_at: When the download was requested, in seconds since the epoch.
@@ -87,6 +90,7 @@ class HistoryEntry:
         url: The URL of the video.
     """
 
+    can_retain: bool
     codec: str
     completed_at: int | None
     created_at: int
@@ -165,6 +169,7 @@ def _history_entry(download: downloads.Download, *, is_selected: bool = False) -
     title = download.title or download.url
     is_long = len(title) > HISTORY_TITLE_LENGTH
     return HistoryEntry(
+        can_retain=download.status not in downloads.UNRETAINABLE_STATUSES,
         codec=codec,
         completed_at=download.completed_at,
         created_at=download.created_at,
@@ -912,6 +917,22 @@ class HistoryState(AuthState):
             status: The status, e.g. ``completed`` or ``failed``.
         """
         self._select({entry.id for entry in self.entries if entry.status == status})
+
+    @rx.event
+    def set_retain(self, download_id: int, retain: bool) -> None:
+        """Change whether the file of a download of the user is retained.
+
+        Args:
+            download_id: The identifier of the download.
+            retain: Whether the file is retained, instead of being deleted after 1 hour.
+        """
+        username = self._get_username()
+        if not username:
+            return
+        # the download failed, or its file was deleted, meanwhile: the history shows it
+        with contextlib.suppress(downloads.NotRetainableError):
+            downloads.set_retain(username, download_id, retain)
+        self._reload()
 
 
 class InfoState(AuthState):
