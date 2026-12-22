@@ -50,7 +50,6 @@ ANALYSIS = ytdlp.Analysis(
         for format_id in ("137", "18")
     ],
 )
-ANALYSIS_FORM = {"url": TEST_URL}
 BACKEND_URL = "http://localhost:8000/"
 
 
@@ -62,7 +61,7 @@ def auth_state() -> AuthState:
 
 @pytest.fixture
 def download_state(auth_state, user, mocker) -> DownloadState:
-    """Create the state of a client that is authenticated, and analyzed a URL."""
+    """Create the state of a client that is authenticated, typed a URL, and analyzed it."""
     auth_state.session_token = auth.create_session(user)
     auth_state.username = user
     mocker.patch.object(downloads, "start")
@@ -70,6 +69,7 @@ def download_state(auth_state, user, mocker) -> DownloadState:
     download_state.analyzed_title = ANALYSIS.title
     download_state.analyzed_url = ANALYSIS.url
     download_state.audio_formats = ANALYSIS.audio_formats
+    download_state.url = TEST_URL
     download_state.video_formats = ANALYSIS.video_formats
     return download_state
 
@@ -84,9 +84,9 @@ def history_state(auth_state, user) -> HistoryState:
     return history_state
 
 
-async def _analyze(download_state: DownloadState, form_data: dict[str, str]) -> list[bool]:
+async def _analyze(download_state: DownloadState) -> list[bool]:
     """Run an analysis, and return whether it was shown as running at every update."""
-    return [download_state.is_analyzing async for _ in download_state.analyze(form_data)]
+    return [download_state.is_analyzing async for _ in download_state.analyze()]
 
 
 def _arguments(event) -> str:
@@ -127,8 +127,8 @@ async def test_analyze_clears_the_previous_analysis(download_state, mocker):
     download_state.confirmation = "started"
     download_state.download_error = "error"
     mocker.patch.object(ytdlp, "analyze", side_effect=ytdlp.YtdlpError("Unsupported URL"))
-    await _analyze(download_state, ANALYSIS_FORM)
-    assert download_state.analysis_error == "Unsupported URL"
+    await _analyze(download_state)
+    assert download_state.request_error == "Unsupported URL"
     assert download_state.analyzed_title == ""
     assert download_state.analyzed_url == ""
     assert download_state.audio_formats == []
@@ -137,28 +137,32 @@ async def test_analyze_clears_the_previous_analysis(download_state, mocker):
     assert download_state.video_formats == []
     assert not download_state.has_formats
     assert not download_state.is_analyzing
+    # the URL stays, to fix it
+    assert download_state.url == TEST_URL
 
 
 async def test_analyze_lists_the_formats_of_the_two_kinds(download_state, mocker):
-    download_state.analysis_error = "error"
+    download_state.request_error = "error"
     download_state.audio_formats = []
     download_state.video_formats = []
     analyze = mocker.patch.object(ytdlp, "analyze", return_value=ANALYSIS)
-    assert await _analyze(download_state, ANALYSIS_FORM) == [True]
+    assert await _analyze(download_state) == [True]
     analyze.assert_called_once_with(TEST_URL)
-    assert download_state.analysis_error == ""
+    assert download_state.request_error == ""
     assert download_state.analyzed_title == ANALYSIS.title
     assert download_state.analyzed_url == ANALYSIS.url
     assert download_state.audio_formats == ANALYSIS.audio_formats
     assert download_state.video_formats == ANALYSIS.video_formats
     assert download_state.has_formats
     assert not download_state.is_analyzing
+    assert download_state.url == TEST_URL
 
 
-@pytest.mark.parametrize("form_data", [{}, {"url": "not a URL"}])
-async def test_analyze_rejects_invalid_values(download_state, fake_ytdlp, form_data):
-    await _analyze(download_state, form_data)
-    assert download_state.analysis_error != ""
+@pytest.mark.parametrize("url", ["", "not a URL"])
+async def test_analyze_rejects_an_invalid_url(download_state, fake_ytdlp, url):
+    download_state.url = url
+    await _analyze(download_state)
+    assert download_state.request_error != ""
     assert not download_state.has_formats
     assert not download_state.is_analyzing
     assert fake_ytdlp.calls == []
@@ -167,11 +171,12 @@ async def test_analyze_rejects_invalid_values(download_state, fake_ytdlp, form_d
 async def test_analyze_signs_out_when_the_session_expired(auth_state, download_state, mocker):
     analyze = mocker.patch.object(ytdlp, "analyze", return_value=ANALYSIS)
     _expire_sessions()
-    assert await _analyze(download_state, ANALYSIS_FORM) == []
+    assert await _analyze(download_state) == []
     analyze.assert_not_called()
     assert not auth_state.is_authenticated
     assert auth_state.session_token == ""
     assert not download_state.has_formats
+    assert download_state.url == ""
 
 
 def test_check_session_accepts_a_valid_cookie(auth_state, user):
@@ -221,8 +226,10 @@ def test_cookie_secure_is_disabled_by_default(monkeypatch):
     assert not state._cookie_secure()
 
 
-def test_download_accepts_the_file_name_and_the_retention(download_state, user):
-    assert download_state.download({"format": "18", "file_name": " zoo ", "retain": "on"})
+def test_download_accepts_the_file_name_and_the_retention_of_the_request(download_state, user):
+    download_state.file_name = " zoo "
+    download_state.retain = True
+    download_state.download({"format": "18"})
     assert download_state.download_error == ""
     (download,) = downloads.list_for_user(user)
     assert download.file_name == "zoo"
@@ -270,7 +277,7 @@ def test_download_file_without_the_url_of_the_backend(history_state, user):
 
 def test_download_rejects_a_format_that_was_not_listed(download_state, user):
     for form_data in ({}, {"format": "251"}, {"format": "best"}):
-        assert download_state.download(form_data) is None
+        download_state.download(form_data)
         assert download_state.download_error == state.FORMAT_ERROR
         assert download_state.confirmation == ""
         # the form stays, to choose a format
@@ -280,11 +287,13 @@ def test_download_rejects_a_format_that_was_not_listed(download_state, user):
 
 
 def test_download_rejects_an_invalid_file_name(download_state, user):
-    assert download_state.download({"format": "18", "file_name": "a" * 151}) is None
+    download_state.file_name = "a" * 151
+    download_state.download({"format": "18"})
     assert "file name" in download_state.download_error
     assert download_state.confirmation == ""
-    # the form stays, to fix the file name
+    # the forms stay, to fix the file name
     assert download_state.analyzed_url == ANALYSIS.url
+    assert download_state.file_name == "a" * 151
     assert download_state.has_formats
     assert downloads.list_for_user(user) == []
     downloads.start.assert_not_called()
@@ -292,7 +301,7 @@ def test_download_rejects_an_invalid_file_name(download_state, user):
 
 def test_download_signs_out_when_the_session_expired(auth_state, download_state, user):
     _expire_sessions()
-    assert download_state.download({"format": "18"}) is None
+    download_state.download({"format": "18"})
     assert not auth_state.is_authenticated
     assert download_state.confirmation == ""
     assert not download_state.has_formats
@@ -308,28 +317,38 @@ def test_download_confirms_a_video_without_title_by_its_url(download_state, user
     )
 
 
-def test_download_forgets_the_analysis_and_clears_the_url_of_the_form(download_state, user):
-    event = download_state.download({"format": "18"})
-    assert event.handler.fn.__qualname__ == "_set_value"
-    assert _arguments(event) == f'"ref_{state.URL_INPUT_ID}" ""'
+def test_download_forgets_the_analysis_and_clears_the_request(download_state, user):
+    download_state.file_name = "zoo"
+    download_state.quick_video_quality = "720p"
+    download_state.retain = True
+    download_state.download({"format": "18"})
     assert download_state.analyzed_title == ""
     assert download_state.analyzed_url == ""
     assert download_state.audio_formats == []
     assert download_state.video_formats == []
+    assert download_state.file_name == ""
+    assert download_state.retain is False
+    assert download_state.url == ""
+    # the quick options stay, for the next quick download
+    assert download_state.quick_video_quality == "720p"
     # the download form is hidden: another download needs another analysis
     assert not download_state.has_formats
-    assert download_state.download({"format": "18"}) is None
+    download_state.download({"format": "18"})
     assert download_state.download_error == state.FORMAT_ERROR
     assert len(downloads.list_for_user(user)) == 1
 
 
 def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
     download_state.download_error = "error"
+    download_state.quick_video_codec = "h264"
+    download_state.url = "https://example.com/typed-after-the-analysis"
     download_state.download({"format": "18"})
     (download,) = downloads.list_for_user(user)
     assert download.url == ANALYSIS.url
     assert download.kind == ytdlp.KIND_VIDEO
     assert download.format_id == "18"
+    # the format is downloaded as it is, whatever the quick options
+    assert (download.codec, download.format, download.quality) == ("", "", "")
     assert download.title == ANALYSIS.title
     assert download.file_name == ""
     assert download.retain is False
@@ -360,6 +379,118 @@ def test_has_formats_with_the_formats_of_one_kind_only(download_state, kind):
     else:
         download_state.audio_formats = []
     assert download_state.has_formats
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"url": ""}, "URL"),
+        ({"url": "not a URL"}, "URL"),
+        ({"file_name": "a" * 151}, "file name"),
+        ({"quick_kind": "both"}, "kind"),
+        ({"quick_video_codec": "mpeg2"}, "codec"),
+        ({"quick_video_format": "avi"}, "format"),
+        ({"quick_video_quality": "4k"}, "quality"),
+        ({"quick_kind": ytdlp.KIND_AUDIO, "quick_audio_format": "mkv"}, "format"),
+        ({"quick_kind": ytdlp.KIND_AUDIO, "quick_audio_quality": "720p"}, "quality"),
+    ],
+)
+def test_quick_download_rejects_invalid_values(download_state, user, values, message):
+    download_state.confirmation = "started"
+    for name, value in values.items():
+        setattr(download_state, name, value)
+    download_state.quick_download()
+    assert message in download_state.request_error
+    assert download_state.confirmation == ""
+    # the request stays, to fix it
+    assert download_state.url == values.get("url", TEST_URL)
+    assert downloads.list_for_user(user) == []
+    downloads.start.assert_not_called()
+
+
+def test_quick_download_signs_out_when_the_session_expired(auth_state, download_state, user):
+    _expire_sessions()
+    download_state.quick_download()
+    assert not auth_state.is_authenticated
+    assert download_state.confirmation == ""
+    assert download_state.url == ""
+    assert downloads.list_for_user(user) == []
+    downloads.start.assert_not_called()
+
+
+def test_quick_download_starts_the_download_of_the_audio(download_state, user):
+    download_state.quick_audio_format = "mp3"
+    download_state.quick_audio_quality = "128k"
+    download_state.quick_kind = ytdlp.KIND_AUDIO
+    # the options of a video do not matter for an audio, which has no codec to prefer
+    download_state.quick_video_codec = "h264"
+    download_state.quick_video_format = "mkv"
+    download_state.quick_video_quality = "720p"
+    download_state.quick_download()
+    (download,) = downloads.list_for_user(user)
+    assert download.kind == ytdlp.KIND_AUDIO
+    assert (download.codec, download.format, download.quality) == ("auto", "mp3", "128k")
+    assert download.format_id == ""
+    downloads.start.assert_called_once_with(download.id)
+    assert download_state.request_error == ""
+
+
+def test_quick_download_starts_the_download_of_the_video(download_state, user):
+    download_state.download_error = "error"
+    download_state.file_name = " zoo "
+    download_state.quick_audio_format = "mp3"
+    download_state.quick_audio_quality = "128k"
+    download_state.quick_video_codec = "h264"
+    download_state.quick_video_format = "mp4"
+    download_state.quick_video_quality = "720p"
+    download_state.request_error = "error"
+    download_state.retain = True
+    download_state.url = f" {TEST_URL} "
+    download_state.quick_download()
+    (download,) = downloads.list_for_user(user)
+    assert download.url == TEST_URL
+    assert download.kind == ytdlp.KIND_VIDEO
+    assert (download.codec, download.format, download.quality) == ("h264", "mp4", "720p")
+    assert download.format_id == ""
+    assert download.file_name == "zoo"
+    assert download.retain is True
+    assert download.status == downloads.STATUS_QUEUED
+    downloads.start.assert_called_once_with(download.id)
+    # the title is unknown, without an analysis
+    assert download_state.confirmation == (
+        f"Download of {TEST_URL} started in background. Check the History page for its progress."
+    )
+    assert download_state.download_error == ""
+    assert download_state.request_error == ""
+    # the request is cleared, and the analysis of the previous one forgotten
+    assert download_state.file_name == ""
+    assert download_state.retain is False
+    assert download_state.url == ""
+    assert not download_state.has_formats
+    # the quick options stay, for the next quick download
+    assert download_state.quick_video_codec == "h264"
+    assert download_state.quick_video_format == "mp4"
+    assert download_state.quick_video_quality == "720p"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("file_name", "zoo"),
+        ("quick_audio_format", "mp3"),
+        ("quick_audio_quality", "128k"),
+        ("quick_kind", ytdlp.KIND_AUDIO),
+        ("quick_video_codec", "h264"),
+        ("quick_video_format", "mp4"),
+        ("quick_video_quality", "720p"),
+        ("retain", True),
+        ("url", "https://example.com/other"),
+    ],
+)
+def test_set_keeps_what_the_user_enters_in_the_request_form(download_state, name, value):
+    assert getattr(download_state, name) != value
+    getattr(download_state, f"set_{name}")(value)
+    assert getattr(download_state, name) == value
 
 
 def test_load_schedules_a_refresh(history_state, user):
@@ -463,13 +594,20 @@ async def test_logout_deletes_the_session(auth_state, user):
     assert auth.get_session_username(token) is None
 
 
-def test_logout_forgets_the_analysis(auth_state, download_state):
+def test_logout_forgets_the_analysis_and_the_request(auth_state, download_state):
     download_state.confirmation = "started"
+    download_state.file_name = "zoo"
+    download_state.quick_kind = ytdlp.KIND_AUDIO
+    download_state.retain = True
     auth_state.logout()
     assert not auth_state.is_authenticated
     assert auth_state.session_token == ""
     assert download_state.analyzed_url == ""
     assert download_state.confirmation == ""
+    assert download_state.file_name == ""
+    assert download_state.quick_kind == ytdlp.KIND_VIDEO
+    assert download_state.retain is False
+    assert download_state.url == ""
     assert not download_state.has_formats
 
 

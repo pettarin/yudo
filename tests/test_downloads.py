@@ -33,7 +33,8 @@ def _create(username: str, **kwargs) -> downloads.Download:
 
 
 def _fake_download(title: str = "Me at the zoo", ext: str = "mp4"):
-    def download(url, kind, format_id, directory, file_name=""):
+    def download(url, kind, *options_and_directory):
+        *_, directory, file_name = options_and_directory
         directory.mkdir(parents=True)
         path = directory / f"{file_name or title}.{ext}"
         path.write_bytes(b"media")
@@ -88,14 +89,17 @@ def test_create_queues_the_download(user):
         user, f" {TEST_URL} ", ytdlp.KIND_AUDIO, "140", file_name=" song ", retain=True, title="T"
     )
     assert download == downloads.Download(
+        codec="",
         completed_at=None,
         created_at=download.created_at,
         error="",
         expires_at=None,
         file_name="song",
+        format="",
         format_id="140",
         id=1,
         kind=ytdlp.KIND_AUDIO,
+        quality="",
         retain=True,
         status=downloads.STATUS_QUEUED,
         title="T",
@@ -104,6 +108,79 @@ def test_create_queues_the_download(user):
     )
     assert before <= download.created_at <= int(time.time())
     assert downloads.get(user, download.id) == download
+
+
+def test_create_quick_asks_for_the_best_by_default(user):
+    for kind in (ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO):
+        download = downloads.create_quick(user, TEST_URL, kind)
+        assert download.codec == "auto"
+        assert download.file_name == ""
+        assert download.format == "auto"
+        assert download.format_id == ""
+        assert download.kind == kind
+        assert download.quality == "best"
+        assert download.retain is False
+
+
+def test_create_quick_queues_the_download(user):
+    before = int(time.time())
+    download = downloads.create_quick(
+        user,
+        f" {TEST_URL} ",
+        ytdlp.KIND_VIDEO,
+        codec="h264",
+        file_name=" clip ",
+        format="mp4",
+        quality="720p",
+        retain=True,
+    )
+    assert download == downloads.Download(
+        codec="h264",
+        completed_at=None,
+        created_at=download.created_at,
+        error="",
+        expires_at=None,
+        file_name="clip",
+        format="mp4",
+        format_id="",
+        id=1,
+        kind=ytdlp.KIND_VIDEO,
+        quality="720p",
+        retain=True,
+        status=downloads.STATUS_QUEUED,
+        title="",
+        url=TEST_URL,
+        username=user,
+    )
+    assert before <= download.created_at <= int(time.time())
+    assert downloads.get(user, download.id) == download
+
+
+def test_create_quick_rejects_an_unknown_user():
+    with pytest.raises(auth.UnknownUserError):
+        downloads.create_quick("nobody", TEST_URL, ytdlp.KIND_VIDEO)
+    assert _count_downloads() == 0
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"url": "file:///etc/passwd"},
+        {"kind": "both"},
+        {"codec": "mpeg2"},
+        {"format": "mp3"},
+        {"quality": "128k"},
+        {"kind": ytdlp.KIND_AUDIO, "codec": "h264"},
+        {"kind": ytdlp.KIND_AUDIO, "format": "mp4"},
+        {"kind": ytdlp.KIND_AUDIO, "quality": "720p"},
+        {"file_name": "a" * 151},
+    ],
+)
+def test_create_quick_rejects_invalid_values(user, arguments):
+    values = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO} | arguments
+    with pytest.raises(ValueError, match="must"):
+        downloads.create_quick(user, values.pop("url"), values.pop("kind"), **values)
+    assert _count_downloads() == 0
 
 
 def test_create_rejects_an_unknown_user():
@@ -295,6 +372,29 @@ def test_run_completes_the_download(user, mocker):
     assert before <= completed.completed_at <= int(time.time())
     assert completed.expires_at == completed.completed_at + downloads.RETENTION_SECONDS
     assert (directory / "zoo.mp4").read_bytes() == b"media"
+
+
+def test_run_completes_the_quick_download(user, mocker):
+    download_file = mocker.patch.object(ytdlp, "download")
+    download_quick = mocker.patch.object(
+        ytdlp, "download_quick", side_effect=_fake_download(ext="mp3")
+    )
+    download = downloads.create_quick(
+        user, TEST_URL, ytdlp.KIND_AUDIO, file_name="zoo", format="mp3", quality="128k"
+    )
+    downloads.run(download.id)
+    directory = downloads.get_download_dir(download.id)
+    download_file.assert_not_called()
+    download_quick.assert_called_once_with(
+        TEST_URL, ytdlp.KIND_AUDIO, "auto", "mp3", "128k", directory, "zoo"
+    )
+    completed = downloads.get(user, download.id)
+    assert completed.status == downloads.STATUS_COMPLETED
+    assert completed.file_name == "zoo.mp3"
+    # the title of a quick download is unknown until it completes
+    assert download.title == ""
+    assert completed.title == "Me at the zoo"
+    assert (directory / "zoo.mp3").read_bytes() == b"media"
 
 
 def test_run_deletes_the_files_of_a_download_deleted_meanwhile(user, mocker):

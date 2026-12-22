@@ -21,11 +21,16 @@ and to download it, as a video file or as an audio-only file.
 
 - User authentication: the application asks for a username and a password,
   and keeps the user signed in for 7 days
-- Analysis of a URL supported by `yt-dlp`: the available video formats
-  and audio-only formats are listed in two panels, from the best quality to the worst
-- Download of the URL in the chosen format, in background,
-  with an optional name for the output file;
+- Quick download of a URL supported by `yt-dlp`, in background, without analyzing it first:
+  the type (video or audio only), the preferred video codec, the format, and the quality
+  are options, and the closest thing that the site offers is downloaded
+- Conversion of the audio of a quick download to M4A (AAC), MP3, or OGG (Vorbis),
+  when the site does not offer it in that format
+- Analysis of a URL: the available video formats and audio-only formats
+  are listed in two panels, from the best quality to the worst
+- Download of the URL in the format chosen after the analysis, in background;
   a video format without audio gets the best audio track added
+- Optional name for the output file of every download
 - Automatic deletion of the downloaded files after about 1 hour,
   unless marked as "to be retained"
 - Download history, with the status of each download (queued, downloading,
@@ -39,7 +44,6 @@ and to download it, as a video file or as an audio-only file.
 
 ## Planned Features
 
-- Conversion of the audio, e.g. to AAC/MP4, MP3, or OGG format
 - Delete the retained files
 - Download the whole history and all the files
 - REST API endpoints for all of the above

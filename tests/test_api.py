@@ -135,13 +135,21 @@ def test_create_download_accepts_the_file_name_and_the_retention(client, headers
         b"not JSON",
         b"[]",
         b"{}",
-        b'{"url": "https://example.com/v", "kind": "video"}',
+        b'{"url": "https://example.com/v"}',
         b'{"url": "https://example.com/v", "format_id": "18"}',
         b'{"kind": "video", "format_id": "18"}',
         b'{"url": "https://example.com/v", "kind": "video", "format_id": 18}',
         b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "file_name": 1}',
         b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "retain": "yes"}',
         b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "retain": 1}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": null}',
+        b'{"url": "https://example.com/v", "kind": "video", "codec": 264}',
+        b'{"url": "https://example.com/v", "kind": "video", "format": null}',
+        b'{"url": "https://example.com/v", "kind": "video", "quality": 720}',
+        # either a format or the options of a quick download
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "codec": "h264"}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "format": "mp4"}',
+        b'{"url": "https://example.com/v", "kind": "video", "format_id": "18", "quality": "best"}',
     ],
 )
 def test_create_download_rejects_a_malformed_body(client, headers, user, start, content):
@@ -171,12 +179,85 @@ def test_create_download_rejects_invalid_values(
     start.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"kind": "video", "codec": "mpeg2"}, "codec of video"),
+        ({"kind": "video", "format": "mp3"}, "format of video"),
+        ({"kind": "video", "quality": "128k"}, "quality of video"),
+        ({"kind": "audio", "codec": "h264"}, "codec of audio"),
+        ({"kind": "audio", "format": "mkv"}, "format of audio"),
+        ({"kind": "audio", "quality": "720p"}, "quality of audio"),
+        ({"kind": "both"}, "kind"),
+        ({"kind": "video", "file_name": "a" * 151}, "file name"),
+    ],
+)
+def test_create_download_rejects_invalid_values_of_a_quick_download(
+    client, headers, user, start, body, message
+):
+    response = client.post(DOWNLOADS_URL, headers=headers, json={"url": TEST_URL} | body)
+    assert response.status_code == 400
+    assert message in response.json()["error"]
+    assert downloads.list_for_user(user) == []
+    start.assert_not_called()
+
+
 def test_create_download_requires_a_token(client, user, start):
     response = client.post(DOWNLOADS_URL, json=DOWNLOAD_BODY)
     assert response.status_code == 401
     assert response.json() == {"error": api.INVALID_TOKEN_ERROR}
     assert downloads.list_for_user(user) == []
     start.assert_not_called()
+
+
+def test_create_download_starts_a_quick_download(client, headers, user, start):
+    response = client.post(
+        DOWNLOADS_URL,
+        headers=headers,
+        json={
+            "url": TEST_URL,
+            "kind": ytdlp.KIND_AUDIO,
+            "format": "mp3",
+            "quality": "128k",
+            "file_name": "song",
+            "retain": True,
+        },
+    )
+    assert response.status_code == 202
+    assert response.headers["Cache-Control"] == NO_STORE
+    (download,) = downloads.list_for_user(user)
+    assert response.headers["Location"] == f"{DOWNLOADS_URL}/{download.id}"
+    assert response.json() == {
+        "codec": "auto",
+        "completed_at": None,
+        "created_at": download.created_at,
+        "error": "",
+        "expires_at": None,
+        "file_name": "song",
+        "format": "mp3",
+        "format_id": "",
+        "id": download.id,
+        "kind": ytdlp.KIND_AUDIO,
+        "quality": "128k",
+        "retain": True,
+        "status": downloads.STATUS_QUEUED,
+        "title": "",
+        "url": TEST_URL,
+    }
+    start.assert_called_once_with(download.id)
+
+
+def test_create_download_starts_a_quick_download_of_the_best_by_default(
+    client, headers, user, start
+):
+    response = client.post(
+        DOWNLOADS_URL, headers=headers, json={"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
+    )
+    assert response.status_code == 202
+    (download,) = downloads.list_for_user(user)
+    assert (download.codec, download.format, download.quality) == ("auto", "auto", "best")
+    assert download.format_id == ""
+    start.assert_called_once_with(download.id)
 
 
 def test_create_download_starts_the_download(client, headers, user, start):
@@ -186,14 +267,17 @@ def test_create_download_starts_the_download(client, headers, user, start):
     (download,) = downloads.list_for_user(user)
     assert response.headers["Location"] == f"{DOWNLOADS_URL}/{download.id}"
     assert response.json() == {
+        "codec": "",
         "completed_at": None,
         "created_at": download.created_at,
         "error": "",
         "expires_at": None,
         "file_name": "",
+        "format": "",
         "format_id": "18",
         "id": download.id,
         "kind": ytdlp.KIND_VIDEO,
+        "quality": "",
         "retain": False,
         "status": downloads.STATUS_QUEUED,
         "title": "",

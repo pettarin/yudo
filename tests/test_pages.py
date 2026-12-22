@@ -6,7 +6,7 @@
 
 import reflex as rx
 
-from yudo import api, downloads, pages, state
+from yudo import api, downloads, pages, state, ytdlp
 from yudo.app import app
 from yudo.state import DownloadState, HistoryState
 
@@ -15,18 +15,6 @@ def _submit_handler(card: rx.Component) -> str:
     """Describe the event handler of the form in a card."""
     (form,) = card.children
     return str(form.event_triggers["on_submit"])
-
-
-def test_analysis_form_asks_for_the_url_only():
-    rendered = str(pages.analysis_form())
-    assert 'name:"url"' in rendered
-    assert 'type:"url"' in rendered
-    assert "RadioGroup" not in rendered
-    assert "Audio only" not in rendered
-    assert "Analyze" in rendered
-    assert "download_state.is_analyzing" in rendered
-    assert "download_state.analysis_error" in rendered
-    assert "DownloadState.analyze" in _submit_handler(pages.analysis_form())
 
 
 def test_app_keeps_the_downloads_tidy():
@@ -46,16 +34,15 @@ def test_app_serves_the_index_page():
     assert app.router("/") == "index"
 
 
-def test_download_form_asks_for_the_format_the_file_name_and_the_retention():
+def test_download_form_asks_for_the_format_only():
     rendered = str(pages.download_form())
     assert "download_state.analyzed_title" in rendered
     assert 'name:"format"' in rendered
-    assert rendered.count('name:"file_name"') == 1
-    assert rendered.count("Checkbox") == 1
-    assert 'name:"retain"' in rendered
-    assert "deleted 1 hour after" in rendered
+    # the name of the file and its retention are asked by the request form
+    assert "file_name" not in rendered
+    assert "Checkbox" not in rendered
     assert rendered.count('type:"submit"') == 1
-    assert "Download" in rendered
+    assert "Download selected format" in rendered
     assert "download_state.download_error" in rendered
     # the confirmation is not in the form, which is hidden when a download starts
     assert "download_state.confirmation" not in rendered
@@ -125,6 +112,23 @@ def test_history_item_shows_the_button_that_downloads_the_file():
     completed = rendered.index('JSON.stringify("completed")')
     expired = rendered.index('JSON.stringify("expired")')
     assert completed < rendered.index("history_state.download_file") < expired
+
+
+def test_history_item_shows_the_options_of_a_quick_download():
+    rendered = str(pages.history_item(HistoryState.entries[0]))
+    # a quick download has no format chosen after an analysis
+    assert '?.["format_id"]?.valueOf?.() === ""' in rendered
+    for field in ("codec", "format", "quality"):
+        assert f'["{field}"]' in rendered
+    for labels in (
+        pages.AUDIO_FORMAT_LABELS,
+        pages.AUDIO_QUALITY_LABELS,
+        pages.VIDEO_CODEC_LABELS,
+        pages.VIDEO_FORMAT_LABELS,
+        pages.VIDEO_QUALITY_LABELS,
+    ):
+        for option, label in labels.items():
+            assert f'case JSON.stringify("{option}"):  return ("{label}")' in rendered
 
 
 def test_history_item_shows_the_title_or_the_url_as_a_link_to_the_video():
@@ -214,6 +218,86 @@ def test_login_dialog_asks_for_the_username_and_the_password():
     assert 'type:"password"' in rendered
     assert "onSubmit" in rendered
     assert "auth_state.error" in rendered
+
+
+def test_request_form_asks_for_the_file_name_and_the_retention():
+    rendered = str(pages.request_form())
+    assert f'id:"{pages.FILE_NAME_INPUT_ID}"' in rendered
+    assert "download_state.file_name" in rendered
+    assert "download_state.set_file_name" in rendered
+    assert f"maxLength:{ytdlp.FILE_NAME_MAX_LENGTH}" in rendered
+    assert rendered.count("Checkbox") == 1
+    assert "checked:reflex___state____state__yudo___state____auth_state__yudo___state____" in (
+        rendered
+    )
+    assert "download_state.retain" in rendered
+    assert "download_state.set_retain" in rendered
+    assert "deleted 1 hour after" in rendered
+
+
+def test_request_form_asks_for_the_url_to_download_or_to_analyze():
+    rendered = str(pages.request_form())
+    assert f'id:"{pages.URL_INPUT_ID}"' in rendered
+    assert 'type:"url"' in rendered
+    assert "download_state.url" in rendered
+    assert "download_state.set_url" in rendered
+    assert "download_state.request_error" in rendered
+    # "Download" submits the form, so the Enter key starts a quick download too
+    assert rendered.count('type:"submit"') == 1
+    assert rendered.index('"Download"') < rendered.index('"Analyze"')
+    assert "DownloadState.quick_download" in _submit_handler(pages.request_form())
+    # "Analyze" does not submit the form
+    assert rendered.count('type:"button"') == 1
+    assert rendered.index("download_state.analyze") < rendered.index('"Analyze"')
+    assert "download_state.is_analyzing" in rendered
+    assert "Subscribe" not in rendered
+
+
+def test_request_form_offers_the_options_of_the_quick_downloads():
+    rendered = str(pages.request_form())
+    for label, select_id in (
+        ("Type", pages.KIND_SELECT_ID),
+        ("Codec", pages.CODEC_SELECT_ID),
+        ("Format", pages.FORMAT_SELECT_ID),
+        ("Quality", pages.QUALITY_SELECT_ID),
+    ):
+        assert f'htmlFor:"{select_id}"' in rendered
+        assert f'"{label}"' in rendered
+        assert f'id:"{select_id}"' in rendered
+    for name in (
+        "quick_audio_format",
+        "quick_audio_quality",
+        "quick_kind",
+        "quick_video_codec",
+        "quick_video_format",
+        "quick_video_quality",
+    ):
+        assert f"download_state.{name}_rx_state_" in rendered
+        assert f"download_state.set_{name}" in rendered
+    for labels in (
+        pages.AUDIO_FORMAT_LABELS,
+        pages.AUDIO_QUALITY_LABELS,
+        pages.KIND_LABELS,
+        pages.VIDEO_CODEC_LABELS,
+        pages.VIDEO_FORMAT_LABELS,
+        pages.VIDEO_QUALITY_LABELS,
+    ):
+        for option, label in labels.items():
+            assert f'RadixThemesSelect.Item,{{value:"{option}"}},"{label}"' in rendered
+    # the options of the three selects depend on the type
+    assert rendered.count("download_state.quick_kind_rx_state_?.valueOf?.() ===") == 3
+    # an audio has no codec to prefer: its only option cannot be changed
+    assert rendered.count("disabled:true") == 1
+
+
+def test_request_form_offers_the_options_that_yt_dlp_knows_in_the_same_order():
+    assert list(pages.AUDIO_CODEC_LABELS) == [ytdlp.DEFAULT_CODEC]
+    assert list(pages.AUDIO_FORMAT_LABELS) == list(ytdlp.AUDIO_FORMATS)
+    assert list(pages.AUDIO_QUALITY_LABELS) == list(ytdlp.AUDIO_QUALITIES)
+    assert set(pages.KIND_LABELS) == ytdlp.KINDS
+    assert list(pages.VIDEO_CODEC_LABELS) == list(ytdlp.VIDEO_CODECS)
+    assert list(pages.VIDEO_FORMAT_LABELS) == list(ytdlp.VIDEO_FORMATS)
+    assert list(pages.VIDEO_QUALITY_LABELS) == list(ytdlp.VIDEO_QUALITIES)
 
 
 def test_status_badge_tells_every_status():

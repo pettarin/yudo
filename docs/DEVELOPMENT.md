@@ -9,7 +9,8 @@
 
 `yt-dlp` needs two programs, to be found in the `PATH`:
 
-- `ffmpeg`, to add the audio track to the video formats that have none;
+- `ffmpeg`, to add the audio track to the video formats that have none, to store a video
+  in the container of a quick download, and to extract and convert the audio;
 - a JavaScript runtime, `deno` or `node`, to list all the formats of YouTube:
   without it, `yt-dlp` logs a warning and some formats may be missing.
 
@@ -47,10 +48,12 @@ Run the commands from the root directory of the project, which contains `rxconfi
 ```
 
 Then open `http://localhost:3000`: the login dialog is the default view.
-After signing in, submit the URL of a video: "Analyze" lists the available formats,
-in a "Video" panel and an "Audio only" panel; choose one format,
-and "Download" starts the download in background: its confirmation replaces the formats,
-and the URL is cleared, so another download needs another analysis.
+After signing in, enter the URL of a video, and optionally the name of the output file
+and whether to retain it. "Download" (or the Enter key) starts a quick download in background,
+with the "Type", "Codec", "Format", and "Quality" options below the URL.
+"Analyze" lists instead the available formats, in a "Video" panel and an "Audio only" panel:
+choose one format, and "Download selected format" starts its download in background.
+Either way, the confirmation of the download replaces the formats, and the URL is cleared.
 "History", in the header, lists the downloads and their status,
 with a "Download" button to save the file of each completed one.
 
@@ -102,6 +105,24 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 
 ## Downloads
 
+- A quick download does not analyze the URL first: its options are preferences,
+  and what the site does not offer is replaced by the closest thing that it offers.
+  If the URL cannot be downloaded at all, the download fails, as the history tells.
+  - Type: `video` or `audio` (audio only).
+  - Codec, for a video: `auto`, `h264`, `h265`, `vp9`, or `av1`. The preferred codec
+    wins over the quality: e.g. H.264 at 1080p is preferred to VP9 at 2160p.
+    An audio has no codec to prefer: `auto` only.
+  - Format, for a video: `auto`, `mp4`, `webm`, or `mkv`. The video is never converted:
+    its streams are stored in the container. Any stream fits `mp4` and `mkv`;
+    only the streams that the site offers in WebM fit `webm`,
+    otherwise the video keeps the container of the site.
+  - Format, for an audio: `auto`, `m4a` (AAC), `mp3`, or `ogg` (Vorbis). With `auto`
+    the audio is never converted. With the other formats, `ffmpeg` converts the best audio
+    of the site, unless the site offers the audio in that format already.
+  - Quality, for a video: `best`, or the maximum height: `2160p`, `1440p`, `1080p`, `720p`,
+    `480p`, `360p`, or `240p`. If the site has nothing that small, the smallest is downloaded.
+  - Quality, for an audio: `best`, or the bitrate: `192k`, `128k`, or `96k`. It is the maximum
+    bitrate of an audio that is not converted, and the bitrate of a converted one.
 - "Analyze" asks `yt-dlp` for the formats of the URL, once, without downloading anything,
   and lists both the video formats and the audio-only formats: a URL can have formats
   of one kind only, and the analysis fails if it has none.
@@ -162,6 +183,14 @@ $ curl -X POST http://localhost:8000/api/v1/downloads \
        -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "video", "format_id": "18"}'
 {"id":1,"status":"queued",...}
 
+# Or start a quick download, without listing the formats first: here the audio, as MP3.
+# The "codec", "format", and "quality" options are optional (see "Downloads" above)
+$ curl -X POST http://localhost:8000/api/v1/downloads \
+       -H 'Authorization: Bearer <token>' \
+       -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "audio", "format": "mp3",
+            "quality": "128k"}'
+{"id":2,"status":"queued",...}
+
 # Check the status of the download, until it is "completed" or "failed"
 $ curl http://localhost:8000/api/v1/downloads/1 -H 'Authorization: Bearer <token>'
 
@@ -183,7 +212,7 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 | `POST /api/v1/auth`   | JSON object with the `username` and `password` strings   | `200`, with `access_token`, `expires_in` (seconds), and `token_type`; `400` if the body is malformed; `401` if the credentials are not valid |
 | `DELETE /api/v1/auth` | `Authorization: Bearer <token>` header                   | `204`, and the token is no longer valid; `401` if the token is missing, unknown, or expired |
 | `POST /api/v1/formats` | JSON object with the `url` string | `200`, with `title`, `duration_seconds`, `url`, and the `video_formats` and the `audio_formats`, the best first, either of which can be empty; `400` if the body is malformed; `422` if the URL cannot be analyzed |
-| `POST /api/v1/downloads` | JSON object with the `url`, `kind` (`video` or `audio`), and `format_id` strings, and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
+| `POST /api/v1/downloads` | JSON object with the `url` and `kind` (`video` or `audio`) strings; either the `format_id` string, to download a listed format, or the optional `codec` (default: `auto`), `format` (default: `auto`), and `quality` (default: `best`) strings, for a quick download; and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
 | `GET /api/v1/downloads` | Optional query parameters: `status` (one or more statuses, repeated or separated by commas), `limit` (at least 1; default: no limit), and `offset` (default: 0) | `200`, with the `downloads` of the user in the statuses, the most recent first, their `total` number, and the `limit` (`null` if none) and the `offset` of the request; `400` if a query parameter is not valid |
 | `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
 | `GET /api/v1/downloads/{id}/file` | Optional `Range` header, to get a part of the file | `200` with the file, as an attachment with its name, or `206` with the part; `404` if the download does not exist or it is the one of another user; `409` if the download is not `completed`; `410` if the file was deleted |
@@ -195,9 +224,11 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 - A format has the `id` to ask for its download, a `label` describing it, and the single values:
   `ext`, `resolution`, `fps`, `video_codec`, `audio_codec`, `bitrate_kbps`, `sample_rate_hz`,
   `size_bytes`, `has_audio`, and `note`. The unknown values are `null` or empty.
-- A download has `id`, `url`, `kind`, `format_id`, `title`, `file_name`, `retain`, `status`,
-  `error`, and the `created_at`, `completed_at`, and `expires_at` times,
-  in seconds since the epoch (see [Downloads](#downloads)).
+- A download has `id`, `url`, `kind`, `format_id`, `codec`, `format`, `quality`, `title`,
+  `file_name`, `retain`, `status`, `error`, and the `created_at`, `completed_at`,
+  and `expires_at` times, in seconds since the epoch (see [Downloads](#downloads)).
+  A quick download has an empty `format_id`, and an empty `title` until it completes;
+  the other downloads have empty `codec`, `format`, and `quality`.
   The file of a `completed` download is served by `GET /api/v1/downloads/{id}/file`.
 - The errors are JSON objects too, e.g. `{"error": "Invalid username or password."}`.
   A `401` for a missing or invalid token has the `WWW-Authenticate: Bearer` header.

@@ -243,6 +243,153 @@ def test_download_never_leaves_its_directory(fake_ytdlp, tmp_path, file_name):
     assert [path.name for path in directory.iterdir()] == [downloaded.path.name]
 
 
+@pytest.mark.parametrize(
+    ("format", "quality", "selector", "sort", "codec", "bitrate"),
+    [
+        ("auto", "best", "ba/b", None, "best", "0"),
+        ("auto", "128k", "ba[abr<=141]/ba[abr>141]/ba/b", ["abr:141"], "best", "128"),
+        ("m4a", "best", "ba[acodec~='^(mp4a|aac)']/ba/b", None, "m4a", "0"),
+        ("m4a", "96k", "ba[acodec~='^(mp4a|aac)'][abr<=106]/ba/b", None, "m4a", "96"),
+        ("mp3", "192k", "ba[acodec~='^(mp3)'][abr<=211]/ba/b", None, "mp3", "192"),
+        ("ogg", "best", "ba[acodec~='^(vorbis)']/ba/b", None, "vorbis", "0"),
+    ],
+)
+def test_download_quick_extracts_the_audio_closest_to_the_options(
+    fake_ytdlp, tmp_path, format, quality, selector, sort, codec, bitrate
+):
+    ytdlp.download_quick(TEST_URL, ytdlp.KIND_AUDIO, "auto", format, quality, tmp_path)
+    assert fake_ytdlp.calls == [(TEST_URL, True)]
+    assert fake_ytdlp.options["format"] == selector
+    assert fake_ytdlp.options.get("format_sort") == sort
+    assert fake_ytdlp.options["postprocessors"] == [
+        {"key": "FFmpegExtractAudio", "preferredcodec": codec, "preferredquality": bitrate}
+    ]
+    assert "merge_output_format" not in fake_ytdlp.options
+    assert fake_ytdlp.options["noplaylist"] is True
+
+
+def test_download_quick_names_the_file_as_the_user_asks(fake_ytdlp, tmp_path):
+    fake_ytdlp.ext = "mp3"
+    downloaded = ytdlp.download_quick(
+        TEST_URL, ytdlp.KIND_AUDIO, "auto", "mp3", "best", tmp_path, " song.mp3 "
+    )
+    assert downloaded == ytdlp.Downloaded(path=tmp_path / "song.mp3", title="Me at the zoo")
+    assert [path.name for path in tmp_path.iterdir()] == ["song.mp3"]
+
+
+def test_download_quick_names_the_file_after_the_title_by_default(fake_ytdlp, tmp_path):
+    downloaded = ytdlp.download_quick(TEST_URL, ytdlp.KIND_VIDEO, "auto", "auto", "best", tmp_path)
+    assert fake_ytdlp.options["outtmpl"] == {"default": ytdlp.DEFAULT_OUTPUT_TEMPLATE}
+    assert downloaded.path == tmp_path / "Me at the zoo [abc].mp4"
+
+
+def test_download_quick_rejects_a_playlist(fake_ytdlp, tmp_path):
+    fake_ytdlp.info = {"_type": "playlist"}
+    fake_ytdlp.skip_download = True
+    with pytest.raises(ytdlp.YtdlpError, match="Playlists"):
+        ytdlp.download_quick(TEST_URL, ytdlp.KIND_VIDEO, "auto", "auto", "best", tmp_path)
+
+
+def test_download_quick_rejects_a_url_that_yt_dlp_cannot_download(fake_ytdlp, tmp_path):
+    fake_ytdlp.error = DownloadError("ERROR: [generic] Unsupported URL")
+    with pytest.raises(ytdlp.YtdlpError) as error:
+        ytdlp.download_quick(TEST_URL, ytdlp.KIND_AUDIO, "auto", "auto", "best", tmp_path)
+    assert str(error.value) == "[generic] Unsupported URL"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"url": "file:///etc/passwd"}, "URL"),
+        ({"kind": "both"}, "kind"),
+        ({"codec": "mpeg2"}, "codec of video must be one of: auto, h264, h265, vp9, av1"),
+        ({"format": "avi"}, "format of video must be one of: auto, mp4, webm, mkv"),
+        ({"quality": "4k"}, "quality of video must be one of: best, 2160p"),
+        ({"kind": "audio", "codec": "vp9"}, "codec of audio must be one of: auto"),
+        ({"kind": "audio", "format": "mp4"}, "format of audio must be one of: auto, m4a, mp3, ogg"),
+        ({"kind": "audio", "quality": "720p"}, "quality of audio must be one of: best, 192k"),
+        ({"file_name": "a" * 151}, "file name"),
+    ],
+)
+def test_download_quick_rejects_invalid_values(fake_ytdlp, tmp_path, arguments, message):
+    values = {
+        "url": TEST_URL,
+        "kind": ytdlp.KIND_VIDEO,
+        "codec": "auto",
+        "format": "auto",
+        "quality": "best",
+        "file_name": "",
+    } | arguments
+    with pytest.raises(ValueError, match=message):
+        ytdlp.download_quick(
+            values["url"],
+            values["kind"],
+            values["codec"],
+            values["format"],
+            values["quality"],
+            tmp_path,
+            values["file_name"],
+        )
+    assert fake_ytdlp.calls == []
+
+
+@pytest.mark.parametrize(
+    ("codec", "format", "quality", "selector", "sort", "container"),
+    [
+        ("auto", "auto", "best", "bv*+ba/b", None, None),
+        (
+            "h264",
+            "auto",
+            "720p",
+            "bv*[height<=720]+ba/b[height<=720]/bv*[height>720]+ba/b[height>720]/bv*+ba/b",
+            ["vcodec:h264", "res:720"],
+            None,
+        ),
+        ("av1", "mkv", "best", "bv*+ba/b", ["vcodec:av01"], "mkv"),
+        ("auto", "mp4", "best", "bv*+ba/b", ["res", "fps", "ext:mp4:m4a"], "mp4"),
+        (
+            "h265",
+            "mp4",
+            "1080p",
+            "bv*[height<=1080]+ba/b[height<=1080]/bv*[height>1080]+ba/b[height>1080]/bv*+ba/b",
+            ["vcodec:h265", "res:1080", "fps", "ext:mp4:m4a"],
+            "mp4",
+        ),
+        (
+            "vp9",
+            "webm",
+            "best",
+            "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b",
+            ["vcodec:vp9"],
+            None,
+        ),
+        (
+            "auto",
+            "webm",
+            "480p",
+            "bv*[ext=webm][height<=480]+ba[ext=webm]/b[ext=webm][height<=480]/"
+            "bv*[ext=webm][height>480]+ba[ext=webm]/b[ext=webm][height>480]/"
+            "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/"
+            "bv*[height<=480]+ba/b[height<=480]/bv*[height>480]+ba/b[height>480]/bv*+ba/b",
+            ["res:480"],
+            None,
+        ),
+    ],
+)
+def test_download_quick_takes_the_video_closest_to_the_options(
+    fake_ytdlp, tmp_path, codec, format, quality, selector, sort, container
+):
+    ytdlp.download_quick(TEST_URL, ytdlp.KIND_VIDEO, codec, format, quality, tmp_path)
+    assert fake_ytdlp.calls == [(TEST_URL, True)]
+    assert fake_ytdlp.options["format"] == selector
+    assert fake_ytdlp.options.get("format_sort") == sort
+    # the streams are stored in the container, never converted
+    assert fake_ytdlp.options.get("merge_output_format") == container
+    assert fake_ytdlp.options.get("postprocessors") == (
+        [{"key": "FFmpegVideoRemuxer", "preferedformat": container}] if container else None
+    )
+
+
 def test_download_rejects_a_live_stream(fake_ytdlp, tmp_path):
     fake_ytdlp.info["is_live"] = True
     fake_ytdlp.skip_download = True
@@ -294,6 +441,17 @@ def test_download_reports_that_nothing_was_downloaded(fake_ytdlp, tmp_path):
     fake_ytdlp.skip_download = True
     with pytest.raises(ytdlp.YtdlpError, match="No file"):
         ytdlp.download(TEST_URL, ytdlp.KIND_VIDEO, "18", tmp_path)
+
+
+def test_quick_options_have_defaults_among_them():
+    assert ytdlp.DEFAULT_CODEC in ytdlp.VIDEO_CODECS
+    assert ytdlp.DEFAULT_FORMAT in ytdlp.AUDIO_FORMATS
+    assert ytdlp.DEFAULT_FORMAT in ytdlp.VIDEO_FORMATS
+    assert ytdlp.DEFAULT_QUALITY in ytdlp.AUDIO_QUALITIES
+    assert ytdlp.DEFAULT_QUALITY in ytdlp.VIDEO_QUALITIES
+    # every audio format but the default one is the format of a codec
+    assert set(ytdlp.AUDIO_NATIVE_CODECS) == set(ytdlp.AUDIO_FORMATS) - {ytdlp.DEFAULT_FORMAT}
+    assert ytdlp.WEBM in ytdlp.VIDEO_FORMATS
 
 
 @pytest.mark.parametrize(

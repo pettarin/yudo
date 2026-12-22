@@ -14,7 +14,19 @@ from urllib.parse import urlsplit
 import yt_dlp
 from yt_dlp.utils import YoutubeDLError, sanitize_filename
 
+# the nominal bitrates are approximate: e.g. a "128 kbps" stream can have 129.5 kbit/s
+AUDIO_BITRATE_TOLERANCE = 1.1
+# the formats that a quick download can extract the audio in,
+# with the codec that ffmpeg converts the audio to, unless it has that codec already
+AUDIO_FORMATS = {"auto": "best", "m4a": "m4a", "mp3": "mp3", "ogg": "vorbis"}
+# what yt-dlp names the codecs that fit the audio formats without converting them
+AUDIO_NATIVE_CODECS = {"m4a": "mp4a|aac", "mp3": "mp3", "ogg": "vorbis"}
+# the qualities that a quick download can ask for the audio in, with their bitrate in kbit/s
+AUDIO_QUALITIES = {"best": 0, "192k": 192, "128k": 128, "96k": 96}
+DEFAULT_CODEC = "auto"
+DEFAULT_FORMAT = "auto"
 DEFAULT_OUTPUT_TEMPLATE = "%(title).150B [%(id)s].%(ext)s"
+DEFAULT_QUALITY = "best"
 ERROR_PREFIX = "ERROR: "
 FILE_NAME_MAX_LENGTH = 150
 FORMAT_ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
@@ -27,6 +39,22 @@ NO_CODEC = "none"
 SOCKET_TIMEOUT_SECONDS = 30
 URL_MAX_LENGTH = 2048
 URL_SCHEMES = frozenset({"http", "https"})
+# the codecs that a quick download can prefer for the video, as yt-dlp sorts them
+VIDEO_CODECS = {"auto": "", "h264": "h264", "h265": "h265", "vp9": "vp9", "av1": "av01"}
+# the containers that a quick download can ask for the video in
+VIDEO_FORMATS = ("auto", "mp4", "webm", "mkv")
+# the qualities that a quick download can ask for the video in, with their height in pixels
+VIDEO_QUALITIES = {
+    "best": 0,
+    "2160p": 2160,
+    "1440p": 1440,
+    "1080p": 1080,
+    "720p": 720,
+    "480p": 480,
+    "360p": 360,
+    "240p": 240,
+}
+WEBM = "webm"
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +128,43 @@ class YtdlpError(Exception):
     """Raised when yt-dlp cannot analyze or download a URL."""
 
 
+def _audio_options(format: str, quality: str) -> dict[str, Any]:
+    """Get the options of yt-dlp that download the audio of a video, as a quick download.
+
+    Args:
+        format: The format of the audio, among ``AUDIO_FORMATS``.
+        quality: The quality of the audio, among ``AUDIO_QUALITIES``.
+
+    Returns:
+        The options. The audio is never converted if the format is ``auto``:
+        the stream with the highest bitrate within the quality is downloaded,
+        or the closest one above it. For the other formats, a stream that has the codec
+        of the format already, within the quality, is downloaded as it is; otherwise
+        the best stream is converted, to the bitrate of the quality.
+    """
+    bitrate = AUDIO_QUALITIES[quality]
+    limit = round(bitrate * AUDIO_BITRATE_TOLERANCE)
+    options: dict[str, Any] = {
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": AUDIO_FORMATS[format],
+                # zero is the best quality that the codec has
+                "preferredquality": str(bitrate),
+            }
+        ]
+    }
+    if format != DEFAULT_FORMAT:
+        native = f"[acodec~='^({AUDIO_NATIVE_CODECS[format]})']"
+        options["format"] = f"ba{native}{f'[abr<={limit}]' if bitrate else ''}/ba/b"
+    elif bitrate:
+        options["format"] = f"ba[abr<={limit}]/ba[abr>{limit}]/ba/b"
+        options["format_sort"] = [f"abr:{limit}"]
+    else:
+        options["format"] = "ba/b"
+    return options
+
+
 def _audio_sort_key(info: dict[str, Any]) -> tuple[float, float]:
     """Get the quality of an audio format, to sort the formats.
 
@@ -144,6 +209,44 @@ def _codec(info: dict[str, Any], key: str) -> str:
     if not codec or codec == NO_CODEC:
         return ""
     return str(codec).split(".")[0]
+
+
+def _download(url: str, options: dict[str, Any], directory: Path, name: str) -> Downloaded:
+    """Download a URL with yt-dlp.
+
+    Args:
+        url: The URL of a video.
+        options: The options of yt-dlp that select what to download.
+        directory: The directory to download the file into, created if missing.
+        name: The name of the file, without the extension,
+            or an empty string to name it after the title of the video.
+
+    Returns:
+        The downloaded file.
+
+    Raises:
+        YtdlpError: If yt-dlp cannot download the URL.
+    """
+    options = _options() | options
+    options["outtmpl"] = {
+        "default": name.replace("%", "%%") + ".%(ext)s" if name else DEFAULT_OUTPUT_TEMPLATE
+    }
+    options["paths"] = {"home": str(directory)}
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except YoutubeDLError as err:
+        raise _error(err) from err
+    _check_info(info)
+    files = info.get("requested_downloads") or []
+    if not files:
+        msg = "No file was downloaded."
+        raise YtdlpError(msg)
+    path = Path(files[0]["filepath"])
+    return Downloaded(
+        path=_undouble_extension(path) if name else path,
+        title=str(info.get("title") or ""),
+    )
 
 
 def _error(err: Exception) -> YtdlpError:
@@ -330,6 +433,66 @@ def _undouble_extension(path: Path) -> Path:
     return path.rename(path.with_name(path.stem))
 
 
+def _video_options(codec: str, format: str, quality: str) -> dict[str, Any]:
+    """Get the options of yt-dlp that download a video, as a quick download.
+
+    Args:
+        codec: The preferred codec of the video, among ``VIDEO_CODECS``.
+        format: The container of the video, among ``VIDEO_FORMATS``.
+        quality: The quality of the video, among ``VIDEO_QUALITIES``.
+
+    Returns:
+        The options. The video is never converted: the stream with the preferred codec,
+        or with the closest one, and with the highest resolution within the quality,
+        or the closest one above it, is downloaded, with the best audio.
+        The streams are then stored in the container: any stream fits ``mkv`` and ``mp4``,
+        but only the streams that a site offers in WebM fit ``webm``, so the video
+        keeps the container of the site if there is none.
+    """
+    height = VIDEO_QUALITIES[quality]
+    options: dict[str, Any] = {}
+    sort = [f"vcodec:{VIDEO_CODECS[codec]}"] if VIDEO_CODECS[codec] else []
+    if height:
+        sort.append(f"res:{height}")
+    selectors = _video_selectors(height)
+    if format == WEBM:
+        selectors = _video_selectors(height, WEBM) + selectors
+    elif format != DEFAULT_FORMAT:
+        if format == "mp4":
+            # among equal streams, the ones that players expect in the container
+            sort += [*([] if height else ["res"]), "fps", "ext:mp4:m4a"]
+        options["merge_output_format"] = format
+        options["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": format}]
+    options["format"] = "/".join(selectors)
+    if sort:
+        options["format_sort"] = sort
+    return options
+
+
+def _video_selectors(height: int, ext: str = "") -> list[str]:
+    """List what yt-dlp can download as a video, from the most to the least wanted.
+
+    Args:
+        height: The maximum height of the video, in pixels, or zero for no maximum.
+        ext: The extension that the streams must have, or an empty string for any.
+
+    Returns:
+        The selectors of the formats: first the videos within the height, then the ones
+        above it, then the ones whose height is unknown. A video stream is taken
+        with the best audio stream, or a format that has both is taken.
+    """
+    ext_filter = f"[ext={ext}]" if ext else ""
+    heights = [f"[height<={height}]", f"[height>{height}]", ""] if height else [""]
+    return [
+        selector
+        for height_filter in heights
+        for selector in (
+            f"bv*{ext_filter}{height_filter}+ba{ext_filter}",
+            f"b{ext_filter}{height_filter}",
+        )
+    ]
+
+
 def _video_sort_key(info: dict[str, Any]) -> tuple[float, float, float, float]:
     """Get the quality of a video format, to sort the formats.
 
@@ -412,28 +575,51 @@ def download(
     kind = validate_kind(kind)
     url = validate_url(url)
     name = validate_file_name(file_name)
-    options = _options() | {
-        "format": f"{format_id}+bestaudio/{format_id}" if kind == KIND_VIDEO else format_id,
-        "outtmpl": {
-            "default": name.replace("%", "%%") + ".%(ext)s" if name else DEFAULT_OUTPUT_TEMPLATE
-        },
-        "paths": {"home": str(directory)},
-    }
-    try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except YoutubeDLError as err:
-        raise _error(err) from err
-    _check_info(info)
-    files = info.get("requested_downloads") or []
-    if not files:
-        msg = "No file was downloaded."
-        raise YtdlpError(msg)
-    path = Path(files[0]["filepath"])
-    return Downloaded(
-        path=_undouble_extension(path) if name else path,
-        title=str(info.get("title") or ""),
-    )
+    selector = f"{format_id}+bestaudio/{format_id}" if kind == KIND_VIDEO else format_id
+    return _download(url, {"format": selector}, directory, name)
+
+
+def download_quick(
+    url: str,
+    kind: str,
+    codec: str,
+    format: str,
+    quality: str,
+    directory: Path,
+    file_name: str = "",
+) -> Downloaded:
+    """Download a URL without analyzing it first, in the format closest to the options.
+
+    The options are preferences: what a site does not offer is replaced by the closest
+    thing that it offers. A video is never converted; an audio is converted
+    only if the site does not offer it in the format.
+
+    Args:
+        url: The URL of a video.
+        kind: What to download: ``audio`` (audio only) or ``video``.
+        codec: The preferred codec of the video, among ``VIDEO_CODECS``;
+            ``auto`` for an audio.
+        format: The format of the file, among ``VIDEO_FORMATS`` or ``AUDIO_FORMATS``.
+        quality: The quality, among ``VIDEO_QUALITIES`` or ``AUDIO_QUALITIES``.
+        directory: The directory to download the file into, created if missing.
+        file_name: The name of the file, without the extension,
+            or an empty string to name it after the title of the video.
+
+    Returns:
+        The downloaded file.
+
+    Raises:
+        ValueError: If the URL, an option, or the name of the file is not valid.
+        YtdlpError: If yt-dlp cannot download the URL.
+    """
+    kind, codec, format, quality = validate_quick_options(kind, codec, format, quality)
+    url = validate_url(url)
+    name = validate_file_name(file_name)
+    if kind == KIND_AUDIO:
+        options = _audio_options(format, quality)
+    else:
+        options = _video_options(codec, format, quality)
+    return _download(url, options, directory, name)
 
 
 def validate_file_name(file_name: str) -> str:
@@ -491,6 +677,36 @@ def validate_kind(kind: str) -> str:
         msg = f"The kind must be {KIND_AUDIO!r} or {KIND_VIDEO!r}."
         raise ValueError(msg)
     return kind
+
+
+def validate_quick_options(
+    kind: str, codec: str, format: str, quality: str
+) -> tuple[str, str, str, str]:
+    """Check the options of a quick download.
+
+    Args:
+        kind: What to download: ``audio`` (audio only) or ``video``.
+        codec: The preferred codec of the video.
+        format: The format of the file.
+        quality: The quality.
+
+    Returns:
+        The kind, the codec, the format, and the quality.
+
+    Raises:
+        ValueError: If the kind is not valid, or an option is not among the ones of the kind:
+            an audio has no codec to prefer, so its codec can only be ``auto``.
+    """
+    kind = validate_kind(kind)
+    if kind == KIND_AUDIO:
+        valid = {"codec": [DEFAULT_CODEC], "format": AUDIO_FORMATS, "quality": AUDIO_QUALITIES}
+    else:
+        valid = {"codec": VIDEO_CODECS, "format": VIDEO_FORMATS, "quality": VIDEO_QUALITIES}
+    for name, value in (("codec", codec), ("format", format), ("quality", quality)):
+        if value not in valid[name]:
+            msg = f"The {name} of {kind} must be one of: {', '.join(valid[name])}."
+            raise ValueError(msg)
+    return kind, codec, format, quality
 
 
 def validate_url(url: str) -> str:

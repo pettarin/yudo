@@ -32,7 +32,8 @@ INTERNAL_ERROR = "Internal Server Error"
 INVALID_BODY_ERROR = 'The body must be a JSON object with the "username" and "password" strings.'
 INVALID_CREDENTIALS_ERROR = "Invalid username or password."
 INVALID_DOWNLOAD_ERROR = (
-    'The body must be a JSON object with the "url", "kind", and "format_id" strings, '
+    'The body must be a JSON object with the "url" and "kind" strings, either the "format_id" '
+    'string or the optional "codec", "format", and "quality" strings, '
     'and optionally the "file_name" string and the "retain" boolean.'
 )
 INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" string.'
@@ -219,10 +220,15 @@ class DownloadsEndpoint(HTTPEndpoint):
     async def post(self, request: Request) -> JSONResponse:
         """Start the download of a URL, in background.
 
+        The download is the one of a format listed for the URL, if the body has
+        its ``format_id``; otherwise it is a quick download, of the format closest
+        to the ``codec``, ``format``, and ``quality`` options.
+
         Args:
-            request: The request, whose body is a JSON object with the ``url``, ``kind``,
-                and ``format_id`` strings, and optionally the ``file_name`` string
-                and the ``retain`` boolean.
+            request: The request, whose body is a JSON object with the ``url`` and ``kind``
+                strings, either the ``format_id`` string or the optional ``codec``,
+                ``format``, and ``quality`` strings, and optionally the ``file_name``
+                string and the ``retain`` boolean.
 
         Returns:
             The queued download, with its location to check its status.
@@ -235,21 +241,34 @@ class DownloadsEndpoint(HTTPEndpoint):
         body = await _get_json_object(request, INVALID_DOWNLOAD_ERROR)
         url = body.get("url")
         kind = body.get("kind")
-        format_id = body.get("format_id")
+        format_id = body.get("format_id", "")
         file_name = body.get("file_name", "")
         retain = body.get("retain", False)
+        quick_options = {
+            "codec": body.get("codec", ytdlp.DEFAULT_CODEC),
+            "format": body.get("format", ytdlp.DEFAULT_FORMAT),
+            "quality": body.get("quality", ytdlp.DEFAULT_QUALITY),
+        }
         if (
             not isinstance(url, str)
             or not isinstance(kind, str)
             or not isinstance(format_id, str)
             or not isinstance(file_name, str)
             or not isinstance(retain, bool)
+            or not all(isinstance(option, str) for option in quick_options.values())
+            # a format is downloaded as it is: it has no options to be the closest to
+            or ("format_id" in body and not quick_options.keys().isdisjoint(body))
         ):
             raise HTTPException(status_code=400, detail=INVALID_DOWNLOAD_ERROR)
         try:
-            download = downloads.create(
-                username, url, kind, format_id, file_name=file_name, retain=retain
-            )
+            if "format_id" in body:
+                download = downloads.create(
+                    username, url, kind, format_id, file_name=file_name, retain=retain
+                )
+            else:
+                download = downloads.create_quick(
+                    username, url, kind, file_name=file_name, retain=retain, **quick_options
+                )
         except ValueError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
         downloads.start(download.id)

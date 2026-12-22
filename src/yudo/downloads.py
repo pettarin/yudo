@@ -26,9 +26,10 @@ MAX_CONCURRENT_DOWNLOADS = 2
 MAX_INTEGER = 2**63 - 1
 RETENTION_SECONDS = 60 * 60
 SELECT_DOWNLOADS = (
-    "SELECT downloads.completed_at, downloads.created_at, downloads.error, downloads.expires_at, "
-    "downloads.file_name, downloads.format_id, downloads.id, downloads.kind, downloads.retain, "
-    "downloads.status, downloads.title, downloads.url, users.username "
+    "SELECT downloads.codec, downloads.completed_at, downloads.created_at, downloads.error, "
+    "downloads.expires_at, downloads.file_name, downloads.format, downloads.format_id, "
+    "downloads.id, downloads.kind, downloads.quality, downloads.retain, downloads.status, "
+    "downloads.title, downloads.url, users.username "
     "FROM downloads JOIN users ON users.id = downloads.user_id "
 )
 STATUS_COMPLETED = "completed"
@@ -51,7 +52,12 @@ _slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
 class Download:
     """A download requested by a user.
 
+    A download is either the one of a format listed by the analysis of the URL,
+    identified by ``format_id``, or a quick one, without analysis, of the format closest
+    to the ``codec``, ``format``, and ``quality`` options: the fields of the other are empty.
+
     Attributes:
+        codec: The preferred codec of the video, for a quick download.
         completed_at: When the download completed or failed, in seconds since the epoch.
         created_at: When the download was requested, in seconds since the epoch.
         error: Why the download failed, or an empty string.
@@ -59,9 +65,11 @@ class Download:
             or None if it is retained or the download did not complete.
         file_name: The name of the downloaded file. Until the download completes,
             the name chosen by the user, or an empty string.
-        format_id: The identifier of the format.
+        format: The format of the file, for a quick download.
+        format_id: The identifier of the format, for a download after an analysis.
         id: The identifier of the download.
         kind: The kind of the format: ``audio`` (audio only) or ``video``.
+        quality: The quality, for a quick download.
         retain: Whether the file is retained, instead of being deleted after 1 hour.
         status: ``queued``, ``downloading``, ``completed``, ``failed``,
             or ``expired`` if the file was deleted.
@@ -70,14 +78,17 @@ class Download:
         username: The user who requested the download.
     """
 
+    codec: str
     completed_at: int | None
     created_at: int
     error: str
     expires_at: int | None
     file_name: str
+    format: str
     format_id: str
     id: int
     kind: str
+    quality: str
     retain: bool
     status: str
     title: str
@@ -95,20 +106,53 @@ def _from_row(row: tuple[Any, ...]) -> Download:
         The download.
     """
     return Download(
-        completed_at=row[0],
-        created_at=row[1],
-        error=row[2],
-        expires_at=row[3],
-        file_name=row[4],
-        format_id=row[5],
-        id=row[6],
-        kind=row[7],
-        retain=bool(row[8]),
-        status=row[9],
-        title=row[10],
-        url=row[11],
-        username=row[12],
+        codec=row[0],
+        completed_at=row[1],
+        created_at=row[2],
+        error=row[3],
+        expires_at=row[4],
+        file_name=row[5],
+        format=row[6],
+        format_id=row[7],
+        id=row[8],
+        kind=row[9],
+        quality=row[10],
+        retain=bool(row[11]),
+        status=row[12],
+        title=row[13],
+        url=row[14],
+        username=row[15],
     )
+
+
+def _insert(username: str, values: dict[str, Any]) -> Download:
+    """Record a download requested by a user, queued.
+
+    Args:
+        username: The user.
+        values: The values of the columns of the download, already checked.
+
+    Returns:
+        The download.
+
+    Raises:
+        UnknownUserError: If the user does not exist.
+    """
+    values = values | {"created_at": int(time.time()), "error": "", "status": STATUS_QUEUED}
+    with db.connect() as connection:
+        user = connection.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if user is None:
+            msg = f"Unknown user: {username!r}"
+            raise auth.UnknownUserError(msg)
+        values["user_id"] = user[0]
+        row = connection.execute(
+            f"INSERT INTO downloads ({', '.join(values)}) "
+            f"VALUES ({', '.join('?' * len(values))}) RETURNING id",
+            list(values.values()),
+        ).fetchone()
+        return _from_row(
+            connection.execute(SELECT_DOWNLOADS + "WHERE downloads.id = ?", (row[0],)).fetchone()
+        )
 
 
 def _remove_files(download_id: int) -> None:
@@ -187,7 +231,7 @@ def create(
     retain: bool = False,
     title: str = "",
 ) -> Download:
-    """Record a download requested by a user, without starting it.
+    """Record the download of a format listed by the analysis of a URL, without starting it.
 
     Args:
         username: The user.
@@ -207,29 +251,65 @@ def create(
         ValueError: If the URL, the kind, the identifier of the format,
             or the name of the file is not valid.
     """
-    values = (
-        ytdlp.validate_url(url),
-        ytdlp.validate_kind(kind),
-        ytdlp.validate_format_id(format_id),
-        title,
-        ytdlp.validate_file_name(file_name),
-        int(retain),
-        STATUS_QUEUED,
-        int(time.time()),
+    return _insert(
+        username,
+        {
+            "file_name": ytdlp.validate_file_name(file_name),
+            "format_id": ytdlp.validate_format_id(format_id),
+            "kind": ytdlp.validate_kind(kind),
+            "retain": int(retain),
+            "title": title,
+            "url": ytdlp.validate_url(url),
+        },
     )
-    with db.connect() as connection:
-        user = connection.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
-        if user is None:
-            msg = f"Unknown user: {username!r}"
-            raise auth.UnknownUserError(msg)
-        row = connection.execute(
-            "INSERT INTO downloads (user_id, url, kind, format_id, title, file_name, retain, "
-            "status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?) RETURNING id",
-            (user[0], *values),
-        ).fetchone()
-        return _from_row(
-            connection.execute(SELECT_DOWNLOADS + "WHERE downloads.id = ?", (row[0],)).fetchone()
-        )
+
+
+def create_quick(
+    username: str,
+    url: str,
+    kind: str,
+    *,
+    codec: str = ytdlp.DEFAULT_CODEC,
+    file_name: str = "",
+    format: str = ytdlp.DEFAULT_FORMAT,
+    quality: str = ytdlp.DEFAULT_QUALITY,
+    retain: bool = False,
+) -> Download:
+    """Record a quick download, of a URL that was not analyzed, without starting it.
+
+    Args:
+        username: The user.
+        url: The URL of the video.
+        kind: What to download: ``audio`` (audio only) or ``video``.
+        codec: The preferred codec of the video; ``auto`` for an audio.
+        file_name: The name of the file, without the extension,
+            or an empty string to name it after the title of the video.
+        format: The format of the file.
+        quality: The quality.
+        retain: Whether to retain the file, instead of deleting it after 1 hour.
+
+    Returns:
+        The download, queued: its title is unknown until it completes.
+
+    Raises:
+        UnknownUserError: If the user does not exist.
+        ValueError: If the URL, an option, or the name of the file is not valid.
+    """
+    kind, codec, format, quality = ytdlp.validate_quick_options(kind, codec, format, quality)
+    return _insert(
+        username,
+        {
+            "codec": codec,
+            "file_name": ytdlp.validate_file_name(file_name),
+            "format": format,
+            "format_id": "",
+            "kind": kind,
+            "quality": quality,
+            "retain": int(retain),
+            "title": "",
+            "url": ytdlp.validate_url(url),
+        },
+    )
 
 
 def delete_expired(now: int | None = None) -> int:
@@ -372,14 +452,20 @@ def run(download_id: int) -> None:
     with db.connect() as connection:
         row = connection.execute(
             "UPDATE downloads SET status = ? WHERE id = ? AND status = ? "
-            "RETURNING url, kind, format_id, file_name, retain",
+            "RETURNING url, kind, format_id, file_name, retain, codec, format, quality",
             (STATUS_DOWNLOADING, download_id, STATUS_QUEUED),
         ).fetchone()
     if row is None:
         return
-    url, kind, format_id, file_name, retain = row
+    url, kind, format_id, file_name, retain, codec, format, quality = row
+    directory = get_download_dir(download_id)
     try:
-        downloaded = ytdlp.download(url, kind, format_id, get_download_dir(download_id), file_name)
+        if format_id:
+            downloaded = ytdlp.download(url, kind, format_id, directory, file_name)
+        else:
+            downloaded = ytdlp.download_quick(
+                url, kind, codec, format, quality, directory, file_name
+            )
     except Exception as err:
         if isinstance(err, ytdlp.YtdlpError):
             error = str(err)

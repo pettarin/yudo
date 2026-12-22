@@ -18,7 +18,6 @@ COOKIE_SECURE_ENV_VAR = "YUDO_COOKIE_SECURE"
 DOWNLOAD_STARTED = (
     "Download of {video} started in background. Check the History page for its progress."
 )
-FILE_NAME_FIELD = "file_name"
 FORMAT_ERROR = "Select one of the formats."
 FORMAT_FIELD = "format"
 HISTORY_PAGE_SIZE = 20
@@ -26,10 +25,7 @@ HISTORY_REFRESH_SECONDS = 3
 HISTORY_ROUTE = "/history"
 HOME_ROUTE = "/"
 LOGIN_ERROR = "Invalid username or password."
-RETAIN_FIELD = "retain"
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
-URL_FIELD = "url"
-URL_INPUT_ID = "url"
 
 
 def _cookie_secure() -> bool:
@@ -130,55 +126,98 @@ class AuthState(rx.State):
 
 
 class DownloadState(AuthState):
-    """The analysis of a URL, and the downloads started from it.
+    """What the user asks to download: a URL, as it is analyzed or with the quick options.
 
     Attributes:
-        analysis_error: Why the last analysis failed, if it did.
         analyzed_title: The title of the analyzed video.
         analyzed_url: The analyzed URL.
         audio_formats: The audio-only formats that the analyzed URL can be downloaded in,
             the best first.
         confirmation: The message confirming that the last download started, if it did.
-        download_error: Why the last download did not start, if it did not.
+        download_error: Why the download of a format of the analyzed URL did not start,
+            if it did not.
+        file_name: The name that the user wants for the file, or an empty string
+            to name it after the title of the video.
         is_analyzing: Whether an analysis is running.
+        quick_audio_format: The format of a quick download of the audio.
+        quick_audio_quality: The quality of a quick download of the audio.
+        quick_kind: What a quick download downloads: ``audio`` (audio only) or ``video``.
+        quick_video_codec: The preferred codec of a quick download of the video.
+        quick_video_format: The format of a quick download of the video.
+        quick_video_quality: The quality of a quick download of the video.
+        request_error: Why the last analysis failed, or the last quick download
+            did not start, if it did not.
+        retain: Whether the user wants the file retained, instead of deleted after 1 hour.
+        url: The URL that the user wants to analyze or to download.
         video_formats: The video formats that the analyzed URL can be downloaded in,
             the best first.
     """
 
-    analysis_error: str = ""
     analyzed_title: str = ""
     analyzed_url: str = ""
     audio_formats: list[ytdlp.Format] = []
     confirmation: str = ""
     download_error: str = ""
+    file_name: str = ""
     is_analyzing: bool = False
+    quick_audio_format: str = ytdlp.DEFAULT_FORMAT
+    quick_audio_quality: str = ytdlp.DEFAULT_QUALITY
+    quick_kind: str = ytdlp.KIND_VIDEO
+    quick_video_codec: str = ytdlp.DEFAULT_CODEC
+    quick_video_format: str = ytdlp.DEFAULT_FORMAT
+    quick_video_quality: str = ytdlp.DEFAULT_QUALITY
+    request_error: str = ""
+    retain: bool = False
+    url: str = ""
     video_formats: list[ytdlp.Format] = []
 
-    @rx.event
-    async def analyze(self, form_data: dict[str, str]) -> AsyncIterator[None]:
-        """List the formats that the URL of the analysis form can be downloaded in.
+    def _clear_messages(self) -> None:
+        """Forget the outcome of the previous action of the user."""
+        self.confirmation = ""
+        self.download_error = ""
+        self.request_error = ""
+
+    def _confirm(self, download: downloads.Download) -> None:
+        """Confirm that a download started, and get ready for the next request.
+
+        The analysis is forgotten, and so are the URL, the name of the file,
+        and its retention: another download, even of the same URL, starts from the URL.
+        The quick options stay, for the next quick download.
 
         Args:
-            form_data: The fields of the analysis form: ``url``.
+            download: The download that started.
+        """
+        video = f"'{download.title}' ({download.url})" if download.title else download.url
+        self._forget_analysis()
+        self.confirmation = DOWNLOAD_STARTED.format(video=video)
+        self.file_name = ""
+        self.retain = False
+        self.url = ""
+
+    def _forget_analysis(self) -> None:
+        """Forget the analyzed URL and its formats."""
+        self.analyzed_title = ""
+        self.analyzed_url = ""
+        self.audio_formats = []
+        self.video_formats = []
+
+    @rx.event
+    async def analyze(self) -> AsyncIterator[None]:
+        """List the formats that the URL can be downloaded in.
 
         Yields:
             Nothing, to show that the analysis is running.
         """
-        self.analysis_error = ""
-        self.analyzed_title = ""
-        self.analyzed_url = ""
-        self.audio_formats = []
-        self.confirmation = ""
-        self.download_error = ""
-        self.video_formats = []
+        self._clear_messages()
+        self._forget_analysis()
         if not self._get_username():
             return
         self.is_analyzing = True
         yield
         try:
-            analysis = await asyncio.to_thread(ytdlp.analyze, str(form_data.get(URL_FIELD, "")))
+            analysis = await asyncio.to_thread(ytdlp.analyze, self.url)
         except (ValueError, ytdlp.YtdlpError) as err:
-            self.analysis_error = str(err)
+            self.request_error = str(err)
             return
         finally:
             self.is_analyzing = False
@@ -188,26 +227,19 @@ class DownloadState(AuthState):
         self.video_formats = analysis.video_formats
 
     @rx.event
-    def download(self, form_data: dict[str, str]) -> rx.event.EventSpec | None:
+    def download(self, form_data: dict[str, str]) -> None:
         """Start the download of the analyzed URL, in the format of the download form.
 
         The format tells its kind: no format is both a video and an audio-only one.
-        Once the download started, the analysis is forgotten: another download,
-        even of the same URL, needs another analysis.
+        The quick options do not matter: the format is downloaded as it is.
 
         Args:
-            form_data: The fields of the download form: ``format``,
-                ``file_name`` (optional), and ``retain`` (present if checked).
-
-        Returns:
-            The event that makes the browser clear the URL of the analysis form,
-            or None if the download did not start.
+            form_data: The fields of the download form: ``format``.
         """
-        self.confirmation = ""
-        self.download_error = ""
+        self._clear_messages()
         username = self._get_username()
         if not username:
-            return None
+            return
         format_id = str(form_data.get(FORMAT_FIELD, ""))
         if format_id in {fmt.id for fmt in self.audio_formats}:
             kind = ytdlp.KIND_AUDIO
@@ -215,29 +247,22 @@ class DownloadState(AuthState):
             kind = ytdlp.KIND_VIDEO
         else:
             self.download_error = FORMAT_ERROR
-            return None
+            return
         try:
             download = downloads.create(
                 username,
                 self.analyzed_url,
                 kind,
                 format_id,
-                file_name=str(form_data.get(FILE_NAME_FIELD, "")),
-                retain=str(form_data.get(RETAIN_FIELD, "")).strip().lower() in TRUE_VALUES,
+                file_name=self.file_name,
+                retain=self.retain,
                 title=self.analyzed_title,
             )
         except ValueError as err:
             self.download_error = str(err)
-            return None
+            return
         downloads.start(download.id)
-        url = self.analyzed_url
-        video = f"'{self.analyzed_title}' ({url})" if self.analyzed_title else url
-        self.analyzed_title = ""
-        self.analyzed_url = ""
-        self.audio_formats = []
-        self.confirmation = DOWNLOAD_STARTED.format(video=video)
-        self.video_formats = []
-        return rx.set_value(URL_INPUT_ID, "")
+        self._confirm(download)
 
     @rx.var
     def has_formats(self) -> bool:
@@ -247,6 +272,117 @@ class DownloadState(AuthState):
             Whether there are formats to choose from.
         """
         return len(self.audio_formats) + len(self.video_formats) > 0
+
+    @rx.event
+    def quick_download(self) -> None:
+        """Start the download of the URL, without analyzing it, with the quick options.
+
+        The URL is checked by the download itself: if it cannot be downloaded,
+        the download fails, as the history tells.
+        """
+        self._clear_messages()
+        username = self._get_username()
+        if not username:
+            return
+        is_audio = self.quick_kind == ytdlp.KIND_AUDIO
+        try:
+            download = downloads.create_quick(
+                username,
+                self.url,
+                self.quick_kind,
+                # an audio has no codec to prefer
+                codec=ytdlp.DEFAULT_CODEC if is_audio else self.quick_video_codec,
+                file_name=self.file_name,
+                format=self.quick_audio_format if is_audio else self.quick_video_format,
+                quality=self.quick_audio_quality if is_audio else self.quick_video_quality,
+                retain=self.retain,
+            )
+        except ValueError as err:
+            self.request_error = str(err)
+            return
+        downloads.start(download.id)
+        self._confirm(download)
+
+    @rx.event
+    def set_file_name(self, file_name: str) -> None:
+        """Keep the name that the user types for the file.
+
+        Args:
+            file_name: The name of the file.
+        """
+        self.file_name = file_name
+
+    @rx.event
+    def set_quick_audio_format(self, audio_format: str) -> None:
+        """Keep the format that the user selects for the quick downloads of the audio.
+
+        Args:
+            audio_format: The format.
+        """
+        self.quick_audio_format = audio_format
+
+    @rx.event
+    def set_quick_audio_quality(self, quality: str) -> None:
+        """Keep the quality that the user selects for the quick downloads of the audio.
+
+        Args:
+            quality: The quality.
+        """
+        self.quick_audio_quality = quality
+
+    @rx.event
+    def set_quick_kind(self, kind: str) -> None:
+        """Keep what the user selects to download with the quick downloads.
+
+        Args:
+            kind: The kind: ``audio`` (audio only) or ``video``.
+        """
+        self.quick_kind = kind
+
+    @rx.event
+    def set_quick_video_codec(self, codec: str) -> None:
+        """Keep the codec that the user selects for the quick downloads of the video.
+
+        Args:
+            codec: The codec.
+        """
+        self.quick_video_codec = codec
+
+    @rx.event
+    def set_quick_video_format(self, video_format: str) -> None:
+        """Keep the format that the user selects for the quick downloads of the video.
+
+        Args:
+            video_format: The format.
+        """
+        self.quick_video_format = video_format
+
+    @rx.event
+    def set_quick_video_quality(self, quality: str) -> None:
+        """Keep the quality that the user selects for the quick downloads of the video.
+
+        Args:
+            quality: The quality.
+        """
+        self.quick_video_quality = quality
+
+    @rx.event
+    def set_retain(self, retain: bool) -> None:
+        """Keep whether the user wants the file retained.
+
+        Args:
+            retain: Whether to retain the file, instead of deleting it after 1 hour.
+        """
+        self.retain = retain
+
+    @rx.event
+    def set_url(self, url: str) -> None:
+        """Keep the URL that the user types.
+
+        Args:
+            url: The URL.
+        """
+        self.url = url
 
 
 class HistoryState(AuthState):

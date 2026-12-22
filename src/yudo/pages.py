@@ -12,14 +12,41 @@ from yudo import downloads, state, ytdlp
 from yudo.state import AuthState, DownloadState, HistoryState
 
 APP_NAME = "yudo"
+AUDIO_FORMAT_LABELS = {"auto": "Auto", "m4a": "M4A", "mp3": "MP3", "ogg": "OGG"}
+AUDIO_QUALITY_LABELS = {
+    "best": "Best",
+    "192k": "192 kbps",
+    "128k": "128 kbps",
+    "96k": "96 kbps",
+}
+# an audio has no codec to prefer
+AUDIO_CODEC_LABELS = {"auto": "Auto"}
+CODEC_SELECT_ID = "codec"
 DIALOG_WIDTH = "22em"
 FILE_NAME_INPUT_ID = "file-name"
 FORMATS_MAX_HEIGHT = "22em"
 FORMATS_SCROLLBAR_GUTTER = "1em"
+FORMAT_SELECT_ID = "format"
 HISTORY_TITLE = "History"
+KIND_LABELS = {"video": "Video", "audio": "Audio only"}
+KIND_SELECT_ID = "kind"
 PAGE_WIDTH = "46em"
 PASSWORD_INPUT_ID = "password"
+QUALITY_SELECT_ID = "quality"
+URL_INPUT_ID = "url"
 USERNAME_INPUT_ID = "username"
+VIDEO_CODEC_LABELS = {"auto": "Auto", "h264": "H.264", "h265": "H.265", "vp9": "VP9", "av1": "AV1"}
+VIDEO_FORMAT_LABELS = {"auto": "Auto", "mp4": "MP4", "webm": "WebM", "mkv": "MKV"}
+VIDEO_QUALITY_LABELS = {
+    "best": "Best",
+    "2160p": "2160p",
+    "1440p": "1440p",
+    "1080p": "1080p",
+    "720p": "720p",
+    "480p": "480p",
+    "360p": "360p",
+    "240p": "240p",
+}
 
 
 def _callout(
@@ -64,6 +91,19 @@ def _field(label: str, control_id: str, control: rx.Component) -> rx.Component:
     )
 
 
+def _label(value: rx.Var[str], labels: dict[str, str]) -> rx.Var[str]:
+    """Show the label of an option of a quick download.
+
+    Args:
+        value: The option.
+        labels: The labels of the options.
+
+    Returns:
+        The label of the option, or the option itself if it has no label.
+    """
+    return rx.match(value, *labels.items(), value)
+
+
 def _local_time(timestamp: rx.Var[int | None]) -> rx.Var[str]:
     """Format a time in the time zone and in the language of the browser.
 
@@ -77,6 +117,58 @@ def _local_time(timestamp: rx.Var[int | None]) -> rx.Var[str]:
         f"new Date({timestamp!s} * 1000).toLocaleString()",
         _var_data=timestamp._get_all_var_data(),
     ).to(str)
+
+
+def _option(
+    label: str,
+    select_id: str,
+    value: str,
+    on_change: rx.event.EventCallback[str],
+    labels: dict[str, str],
+) -> rx.Component:
+    """Create a select of the options of the quick downloads, with its label on the left.
+
+    Args:
+        label: The text of the label.
+        select_id: The id of the select.
+        value: The selected option.
+        on_change: What keeps the option that the user selects.
+        labels: The labels of the options, in the order of the select:
+            a select with one option is disabled.
+
+    Returns:
+        The label and the select, joined.
+    """
+    return rx.flex(
+        rx.el.label(
+            label,
+            html_for=select_id,
+            style={
+                "align_items": "center",
+                "background_color": "var(--gray-a3)",
+                "border_radius": "var(--radius-2) 0 0 var(--radius-2)",
+                "box_shadow": "inset 0 0 0 1px var(--gray-a7)",
+                "display": "flex",
+                "font_size": "var(--font-size-2)",
+                "padding": "0 var(--space-3)",
+            },
+        ),
+        rx.select.root(
+            rx.select.trigger(
+                border_radius="0 var(--radius-2) var(--radius-2) 0",
+                flex="1",
+                id=select_id,
+                min_width="0",
+            ),
+            rx.select.content(
+                *[rx.select.item(text, value=option) for option, text in labels.items()]
+            ),
+            disabled=len(labels) == 1,
+            on_change=on_change,
+            value=value,
+        ),
+        width="100%",
+    )
 
 
 def _page(view: rx.Component) -> rx.Component:
@@ -95,45 +187,41 @@ def _page(view: rx.Component) -> rx.Component:
     )
 
 
-def analysis_form() -> rx.Component:
-    """Create the form asking for the URL to analyze.
+def _quick_options(download: rx.vars.ObjectVar[downloads.Download]) -> rx.Component:
+    """Describe the options of a quick download of the history.
+
+    Args:
+        download: The quick download.
 
     Returns:
-        The form.
+        The options that the download was asked with.
     """
-    return rx.card(
-        rx.form(
-            rx.vstack(
-                _field(
-                    "URL of the video",
-                    state.URL_INPUT_ID,
-                    rx.input(
-                        auto_focus=True,
-                        id=state.URL_INPUT_ID,
-                        name=state.URL_FIELD,
-                        placeholder="https://www.youtube.com/watch?v=...",
-                        required=True,
-                        type="url",
-                        width="100%",
-                    ),
-                ),
-                rx.button("Analyze", loading=DownloadState.is_analyzing, type="submit"),
-                _callout(DownloadState.analysis_error, "red", "triangle_alert", "alert"),
-                spacing="4",
-            ),
-            on_submit=DownloadState.analyze,
+    return rx.cond(
+        download.kind == ytdlp.KIND_AUDIO,
+        rx.fragment(
+            " · Format: ",
+            _label(download.format, AUDIO_FORMAT_LABELS),
+            " · Quality: ",
+            _label(download.quality, AUDIO_QUALITY_LABELS),
         ),
-        size="3",
-        width="100%",
+        rx.fragment(
+            " · Codec: ",
+            _label(download.codec, VIDEO_CODEC_LABELS),
+            " · Format: ",
+            _label(download.format, VIDEO_FORMAT_LABELS),
+            " · Quality: ",
+            _label(download.quality, VIDEO_QUALITY_LABELS),
+        ),
     )
 
 
 def download_form() -> rx.Component:
-    """Create the form asking for the format to download, the file name, and the retention.
+    """Create the form asking for the format to download, among the ones of the analyzed URL.
 
     Returns:
         The form, with a panel of the video formats and one of the audio-only formats:
-        only one format can be chosen, in either panel.
+        only one format can be chosen, in either panel. The name of the file
+        and its retention are the ones of the request form.
     """
     return rx.card(
         rx.form(
@@ -166,22 +254,7 @@ def download_form() -> rx.Component:
                     required=True,
                     width="100%",
                 ),
-                _field(
-                    "File name (optional)",
-                    FILE_NAME_INPUT_ID,
-                    rx.input(
-                        id=FILE_NAME_INPUT_ID,
-                        max_length=ytdlp.FILE_NAME_MAX_LENGTH,
-                        name=state.FILE_NAME_FIELD,
-                        placeholder="Leave blank to use the title of the video",
-                        width="100%",
-                    ),
-                ),
-                rx.checkbox(
-                    "Retain the file (otherwise it is deleted 1 hour after the download)",
-                    name=state.RETAIN_FIELD,
-                ),
-                rx.button("Download", type="submit"),
+                rx.button("Download selected format", type="submit"),
                 _callout(DownloadState.download_error, "red", "triangle_alert", "alert"),
                 spacing="4",
             ),
@@ -327,6 +400,7 @@ def history_item(download: rx.vars.ObjectVar[downloads.Download]) -> rx.Componen
             ),
             rx.text(
                 rx.cond(download.kind == ytdlp.KIND_AUDIO, "Audio only", "Video"),
+                rx.cond(download.format_id == "", _quick_options(download)),
                 rx.cond(download.file_name != "", rx.fragment(" · ", download.file_name)),
                 " · Requested ",
                 _local_time(download.created_at),
@@ -388,7 +462,7 @@ def history_page() -> rx.Component:
 
 
 def home() -> rx.Component:
-    """Create the view shown to an authenticated user: analyze a URL, then download it.
+    """Create the view shown to an authenticated user: download a URL, or analyze it first.
 
     Returns:
         The view: the download form is shown after an analysis, until a download starts;
@@ -397,7 +471,7 @@ def home() -> rx.Component:
     return rx.center(
         rx.vstack(
             header(HISTORY_TITLE, state.HISTORY_ROUTE),
-            analysis_form(),
+            request_form(),
             rx.cond(DownloadState.has_formats, download_form()),
             _callout(DownloadState.confirmation, "green", "circle_check", "status"),
             max_width=PAGE_WIDTH,
@@ -474,6 +548,139 @@ def login_dialog() -> rx.Component:
             max_width="90vw",
         ),
         min_height="100vh",
+    )
+
+
+def request_form() -> rx.Component:
+    """Create the form asking for the URL, and for how to download it.
+
+    Returns:
+        The form: "Download" starts a quick download, with the options of the form,
+        and "Analyze" lists the formats of the URL, to choose one.
+    """
+    is_audio = DownloadState.quick_kind == ytdlp.KIND_AUDIO
+    return rx.card(
+        rx.form(
+            rx.vstack(
+                rx.flex(
+                    rx.input(
+                        aria_label="URL of the video",
+                        auto_focus=True,
+                        border_radius="var(--radius-3) 0 0 var(--radius-3)",
+                        flex="1",
+                        id=URL_INPUT_ID,
+                        on_change=DownloadState.set_url,
+                        placeholder="Enter the URL of a video",
+                        required=True,
+                        size="3",
+                        type="url",
+                        value=DownloadState.url,
+                    ),
+                    rx.button(
+                        "Download",
+                        border_radius="0",
+                        disabled=DownloadState.is_analyzing,
+                        size="3",
+                        type="submit",
+                    ),
+                    rx.button(
+                        "Analyze",
+                        border_radius="0 var(--radius-3) var(--radius-3) 0",
+                        loading=DownloadState.is_analyzing,
+                        on_click=DownloadState.analyze,
+                        size="3",
+                        type="button",
+                        variant="outline",
+                    ),
+                    width="100%",
+                ),
+                rx.grid(
+                    _option(
+                        "Type",
+                        KIND_SELECT_ID,
+                        DownloadState.quick_kind,
+                        DownloadState.set_quick_kind,
+                        KIND_LABELS,
+                    ),
+                    rx.cond(
+                        is_audio,
+                        _option(
+                            "Codec",
+                            CODEC_SELECT_ID,
+                            ytdlp.DEFAULT_CODEC,
+                            DownloadState.set_quick_video_codec,
+                            AUDIO_CODEC_LABELS,
+                        ),
+                        _option(
+                            "Codec",
+                            CODEC_SELECT_ID,
+                            DownloadState.quick_video_codec,
+                            DownloadState.set_quick_video_codec,
+                            VIDEO_CODEC_LABELS,
+                        ),
+                    ),
+                    rx.cond(
+                        is_audio,
+                        _option(
+                            "Format",
+                            FORMAT_SELECT_ID,
+                            DownloadState.quick_audio_format,
+                            DownloadState.set_quick_audio_format,
+                            AUDIO_FORMAT_LABELS,
+                        ),
+                        _option(
+                            "Format",
+                            FORMAT_SELECT_ID,
+                            DownloadState.quick_video_format,
+                            DownloadState.set_quick_video_format,
+                            VIDEO_FORMAT_LABELS,
+                        ),
+                    ),
+                    rx.cond(
+                        is_audio,
+                        _option(
+                            "Quality",
+                            QUALITY_SELECT_ID,
+                            DownloadState.quick_audio_quality,
+                            DownloadState.set_quick_audio_quality,
+                            AUDIO_QUALITY_LABELS,
+                        ),
+                        _option(
+                            "Quality",
+                            QUALITY_SELECT_ID,
+                            DownloadState.quick_video_quality,
+                            DownloadState.set_quick_video_quality,
+                            VIDEO_QUALITY_LABELS,
+                        ),
+                    ),
+                    columns=rx.breakpoints(initial="1", xs="2", md="4"),
+                    spacing="3",
+                    width="100%",
+                ),
+                _field(
+                    "File name (optional)",
+                    FILE_NAME_INPUT_ID,
+                    rx.input(
+                        id=FILE_NAME_INPUT_ID,
+                        max_length=ytdlp.FILE_NAME_MAX_LENGTH,
+                        on_change=DownloadState.set_file_name,
+                        placeholder="Leave blank to use the title of the video",
+                        value=DownloadState.file_name,
+                        width="100%",
+                    ),
+                ),
+                rx.checkbox(
+                    "Retain the file (otherwise it is deleted 1 hour after the download)",
+                    checked=DownloadState.retain,
+                    on_change=DownloadState.set_retain,
+                ),
+                _callout(DownloadState.request_error, "red", "triangle_alert", "alert"),
+                spacing="4",
+            ),
+            on_submit=DownloadState.quick_download,
+        ),
+        size="3",
+        width="100%",
     )
 
 

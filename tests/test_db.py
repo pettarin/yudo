@@ -11,6 +11,34 @@ import pytest
 
 from yudo import db
 
+# the tables that a DB had before the quick downloads, with one download
+OLDER_DB = """
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE downloads (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    format_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    retain INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    expires_at INTEGER
+);
+INSERT INTO users (username, password_hash, created_at) VALUES ('alice', 'hash', 0);
+INSERT INTO downloads (user_id, url, kind, format_id, title, file_name, retain, status, error,
+    created_at) VALUES (1, 'https://example.com/v', 'video', '18', 'T', '', 0, 'queued', '', 0);
+"""
+
 
 def _insert_user(connection: sqlite3.Connection, username: str) -> None:
     connection.execute(
@@ -22,6 +50,21 @@ def _insert_user(connection: sqlite3.Connection, username: str) -> None:
 def _usernames() -> list[str]:
     with db.connect() as connection:
         return [row[0] for row in connection.execute("SELECT username FROM users")]
+
+
+def test_connect_adds_the_missing_columns_to_an_older_db(db_path):
+    db_path.parent.mkdir(parents=True)
+    older = sqlite3.connect(db_path)
+    older.executescript(OLDER_DB)
+    older.close()
+    # the second time, the columns are there already
+    for _ in range(2):
+        with db.connect() as connection:
+            rows = connection.execute(
+                "SELECT format_id, title, codec, format, quality FROM downloads"
+            ).fetchall()
+        assert rows == [("18", "T", "", "", "")]
+    assert _usernames() == ["alice"]
 
 
 def test_connect_closes_the_connection():
@@ -51,6 +94,12 @@ def test_connect_creates_the_tables():
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
     assert tables == {"downloads", "sessions", "users"}
+
+
+def test_connect_creates_the_tables_with_the_columns_added_to_the_older_dbs():
+    with db.connect() as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(downloads)")}
+    assert columns.issuperset(db.ADDED_DOWNLOADS_COLUMNS)
 
 
 def test_connect_enforces_foreign_keys():
