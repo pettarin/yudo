@@ -19,7 +19,6 @@ FORMATS_SCROLLBAR_GUTTER = "1em"
 HISTORY_TITLE = "History"
 PAGE_WIDTH = "46em"
 PASSWORD_INPUT_ID = "password"
-URL_INPUT_ID = "url"
 USERNAME_INPUT_ID = "username"
 
 
@@ -107,10 +106,10 @@ def analysis_form() -> rx.Component:
             rx.vstack(
                 _field(
                     "URL of the video",
-                    URL_INPUT_ID,
+                    state.URL_INPUT_ID,
                     rx.input(
                         auto_focus=True,
-                        id=URL_INPUT_ID,
+                        id=state.URL_INPUT_ID,
                         name=state.URL_FIELD,
                         placeholder="https://www.youtube.com/watch?v=...",
                         required=True,
@@ -184,7 +183,6 @@ def download_form() -> rx.Component:
                 ),
                 rx.button("Download", type="submit"),
                 _callout(DownloadState.download_error, "red", "triangle_alert", "alert"),
-                _callout(DownloadState.confirmation, "green", "circle_check", "status"),
                 spacing="4",
             ),
             on_submit=DownloadState.download,
@@ -393,13 +391,15 @@ def home() -> rx.Component:
     """Create the view shown to an authenticated user: analyze a URL, then download it.
 
     Returns:
-        The view.
+        The view: the download form is shown after an analysis, until a download starts;
+        then the confirmation of the download takes its place.
     """
     return rx.center(
         rx.vstack(
             header(HISTORY_TITLE, state.HISTORY_ROUTE),
             analysis_form(),
             rx.cond(DownloadState.has_formats, download_form()),
+            _callout(DownloadState.confirmation, "green", "circle_check", "status"),
             max_width=PAGE_WIDTH,
             padding="4",
             spacing="5",

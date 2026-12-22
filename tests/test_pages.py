@@ -57,7 +57,8 @@ def test_download_form_asks_for_the_format_the_file_name_and_the_retention():
     assert rendered.count('type:"submit"') == 1
     assert "Download" in rendered
     assert "download_state.download_error" in rendered
-    assert "download_state.confirmation" in rendered
+    # the confirmation is not in the form, which is hidden when a download starts
+    assert "download_state.confirmation" not in rendered
     assert "DownloadState.download" in _submit_handler(pages.download_form())
 
 
@@ -174,6 +175,14 @@ def test_home_shows_the_button_that_opens_the_history():
     rendered = str(pages.home())
     assert "History" in rendered
     assert f'["path"] : "{state.HISTORY_ROUTE}"' in rendered
+
+
+def test_home_shows_the_confirmation_of_a_download_below_the_forms():
+    rendered = str(pages.home())
+    assert 'role:"status"' in rendered
+    assert rendered.index("download_state.has_formats") < rendered.index(
+        "download_state.confirmation"
+    )
 
 
 def test_home_shows_the_download_form_after_an_analysis():

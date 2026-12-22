@@ -49,7 +49,8 @@ Run the commands from the root directory of the project, which contains `rxconfi
 Then open `http://localhost:3000`: the login dialog is the default view.
 After signing in, submit the URL of a video: "Analyze" lists the available formats,
 in a "Video" panel and an "Audio only" panel; choose one format,
-and "Download" starts the download in background.
+and "Download" starts the download in background: its confirmation replaces the formats,
+and the URL is cleared, so another download needs another analysis.
 "History", in the header, lists the downloads and their status,
 with a "Download" button to save the file of each completed one.
 

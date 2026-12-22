@@ -222,7 +222,7 @@ def test_cookie_secure_is_disabled_by_default(monkeypatch):
 
 
 def test_download_accepts_the_file_name_and_the_retention(download_state, user):
-    download_state.download({"format": "18", "file_name": " zoo ", "retain": "on"})
+    assert download_state.download({"format": "18", "file_name": " zoo ", "retain": "on"})
     assert download_state.download_error == ""
     (download,) = downloads.list_for_user(user)
     assert download.file_name == "zoo"
@@ -270,29 +270,57 @@ def test_download_file_without_the_url_of_the_backend(history_state, user):
 
 def test_download_rejects_a_format_that_was_not_listed(download_state, user):
     for form_data in ({}, {"format": "251"}, {"format": "best"}):
-        download_state.download(form_data)
+        assert download_state.download(form_data) is None
         assert download_state.download_error == state.FORMAT_ERROR
         assert download_state.confirmation == ""
+        # the form stays, to choose a format
+        assert download_state.has_formats
     assert downloads.list_for_user(user) == []
     downloads.start.assert_not_called()
 
 
 def test_download_rejects_an_invalid_file_name(download_state, user):
-    download_state.download({"format": "18", "file_name": "a" * 151})
+    assert download_state.download({"format": "18", "file_name": "a" * 151}) is None
     assert "file name" in download_state.download_error
     assert download_state.confirmation == ""
+    # the form stays, to fix the file name
+    assert download_state.analyzed_url == ANALYSIS.url
+    assert download_state.has_formats
     assert downloads.list_for_user(user) == []
     downloads.start.assert_not_called()
 
 
 def test_download_signs_out_when_the_session_expired(auth_state, download_state, user):
     _expire_sessions()
-    download_state.download({"format": "18"})
+    assert download_state.download({"format": "18"}) is None
     assert not auth_state.is_authenticated
     assert download_state.confirmation == ""
     assert not download_state.has_formats
     assert downloads.list_for_user(user) == []
     downloads.start.assert_not_called()
+
+
+def test_download_confirms_a_video_without_title_by_its_url(download_state, user):
+    download_state.analyzed_title = ""
+    download_state.download({"format": "18"})
+    assert download_state.confirmation == (
+        f"Download of {TEST_URL} started in background. Check the History page for its progress."
+    )
+
+
+def test_download_forgets_the_analysis_and_clears_the_url_of_the_form(download_state, user):
+    event = download_state.download({"format": "18"})
+    assert event.handler.fn.__qualname__ == "_set_value"
+    assert _arguments(event) == f'"ref_{state.URL_INPUT_ID}" ""'
+    assert download_state.analyzed_title == ""
+    assert download_state.analyzed_url == ""
+    assert download_state.audio_formats == []
+    assert download_state.video_formats == []
+    # the download form is hidden: another download needs another analysis
+    assert not download_state.has_formats
+    assert download_state.download({"format": "18"}) is None
+    assert download_state.download_error == state.FORMAT_ERROR
+    assert len(downloads.list_for_user(user)) == 1
 
 
 def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
@@ -307,9 +335,11 @@ def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
     assert download.retain is False
     assert download.status == downloads.STATUS_QUEUED
     downloads.start.assert_called_once_with(download.id)
-    assert download_state.confirmation == state.DOWNLOAD_STARTED + ANALYSIS.title
+    assert download_state.confirmation == (
+        f"Download of 'Me at the zoo' ({TEST_URL}) started in background. "
+        "Check the History page for its progress."
+    )
     assert download_state.download_error == ""
-    assert download_state.has_formats
 
 
 @pytest.mark.parametrize(

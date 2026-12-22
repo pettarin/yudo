@@ -15,7 +15,9 @@ import reflex as rx
 from yudo import api, auth, downloads, ytdlp
 
 COOKIE_SECURE_ENV_VAR = "YUDO_COOKIE_SECURE"
-DOWNLOAD_STARTED = "Download started in background: "
+DOWNLOAD_STARTED = (
+    "Download of {video} started in background. Check the History page for its progress."
+)
 FILE_NAME_FIELD = "file_name"
 FORMAT_ERROR = "Select one of the formats."
 FORMAT_FIELD = "format"
@@ -27,6 +29,7 @@ LOGIN_ERROR = "Invalid username or password."
 RETAIN_FIELD = "retain"
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
 URL_FIELD = "url"
+URL_INPUT_ID = "url"
 
 
 def _cookie_secure() -> bool:
@@ -185,20 +188,26 @@ class DownloadState(AuthState):
         self.video_formats = analysis.video_formats
 
     @rx.event
-    def download(self, form_data: dict[str, str]) -> None:
+    def download(self, form_data: dict[str, str]) -> rx.event.EventSpec | None:
         """Start the download of the analyzed URL, in the format of the download form.
 
         The format tells its kind: no format is both a video and an audio-only one.
+        Once the download started, the analysis is forgotten: another download,
+        even of the same URL, needs another analysis.
 
         Args:
             form_data: The fields of the download form: ``format``,
                 ``file_name`` (optional), and ``retain`` (present if checked).
+
+        Returns:
+            The event that makes the browser clear the URL of the analysis form,
+            or None if the download did not start.
         """
         self.confirmation = ""
         self.download_error = ""
         username = self._get_username()
         if not username:
-            return
+            return None
         format_id = str(form_data.get(FORMAT_FIELD, ""))
         if format_id in {fmt.id for fmt in self.audio_formats}:
             kind = ytdlp.KIND_AUDIO
@@ -206,7 +215,7 @@ class DownloadState(AuthState):
             kind = ytdlp.KIND_VIDEO
         else:
             self.download_error = FORMAT_ERROR
-            return
+            return None
         try:
             download = downloads.create(
                 username,
@@ -219,9 +228,16 @@ class DownloadState(AuthState):
             )
         except ValueError as err:
             self.download_error = str(err)
-            return
+            return None
         downloads.start(download.id)
-        self.confirmation = DOWNLOAD_STARTED + self.analyzed_title
+        url = self.analyzed_url
+        video = f"'{self.analyzed_title}' ({url})" if self.analyzed_title else url
+        self.analyzed_title = ""
+        self.analyzed_url = ""
+        self.audio_formats = []
+        self.confirmation = DOWNLOAD_STARTED.format(video=video)
+        self.video_formats = []
+        return rx.set_value(URL_INPUT_ID, "")
 
     @rx.var
     def has_formats(self) -> bool:
