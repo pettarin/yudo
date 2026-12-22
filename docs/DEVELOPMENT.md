@@ -157,7 +157,8 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 - The "History" page (`/history`) lists the downloads of the user in a table,
   the most recent first (by identifier), 20 per page, whatever their status:
   the running ones show a progress bar, the speed, and the time left.
-  The times are shown in the time zone of the browser.
+  The first column is the identifier of the download; the title of the video is cut
+  after 80 characters. The times are shown in the time zone of the browser.
 - The title of a completed download, and the first icon of its row, save its file,
   until the file is deleted: the backend checks the session and the download,
   then the browser asks the REST API for the file, authenticated by the session cookie.

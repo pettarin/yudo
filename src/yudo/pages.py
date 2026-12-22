@@ -449,6 +449,7 @@ def history() -> rx.Component:
                             *[
                                 rx.table.column_header_cell(title, white_space="nowrap")
                                 for title in (
+                                    "ID",
                                     "Video",
                                     "Status",
                                     "Speed",
@@ -457,7 +458,6 @@ def history() -> rx.Component:
                                     "Quality",
                                     "Codec / Format",
                                     "File Size",
-                                    "Requested",
                                     "Actions",
                                 )
                             ],
@@ -555,16 +555,17 @@ def history_row(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
         The row: the title of the video downloads the file, once the download completed.
     """
     return rx.table.row(
+        rx.table.cell(download.id),
         rx.table.row_header_cell(
             rx.cond(
                 download.status == downloads.STATUS_COMPLETED,
                 rx.link(
-                    download.title,
+                    download.short_title,
                     href="#",
                     on_click=HistoryState.download_file(download.id).prevent_default,
                     title="Download the file",
                 ),
-                download.title,
+                download.short_title,
             ),
             min_width="14em",
             overflow_wrap="anywhere",
@@ -606,7 +607,6 @@ def history_row(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
             ),
         ),
         rx.table.cell(_value(download.size)),
-        rx.table.cell(_local_time(download.created_at)),
         rx.table.cell(history_actions(download)),
         align="center",
         key=download.id,

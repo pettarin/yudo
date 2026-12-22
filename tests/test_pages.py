@@ -159,7 +159,6 @@ def test_history_row_shows_the_download():
     rendered = str(pages.history_row(HistoryState.entries[0]))
     for field in (
         "codec",
-        "created_at",
         "error",
         "eta",
         "expires_at",
@@ -170,14 +169,21 @@ def test_history_row_shows_the_download():
         "progress_label",
         "quality",
         "retain",
+        "short_title",
         "size",
         "speed",
         "status",
-        "title",
         "url",
     ):
         assert f'["{field}"]' in rendered
-    assert rendered.count("toLocaleString()") == 2
+    # when the download was requested is among its details, not in its row
+    assert '["created_at"]' not in rendered
+    assert rendered.count("toLocaleString()") == 1
+    # the identifier of the download comes first
+    assert rendered.index("RadixThemesTable.Cell,{},") < rendered.index(
+        "RadixThemesTable.RowHeaderCell"
+    )
+    assert rendered.index('?.["id"])') < rendered.index("RadixThemesTable.RowHeaderCell")
     assert "The file is kept forever" in rendered
     assert "The file is deleted " in rendered
     assert "RadixThemesProgress" in rendered
@@ -188,7 +194,9 @@ def test_history_row_shows_the_download():
 
 def test_history_row_shows_the_title_that_downloads_the_file_once_completed():
     rendered = str(pages.history_row(HistoryState.entries[0]))
-    assert rendered.count('["title"]') == 2
+    # the title is cut, with or without the link
+    assert rendered.count('["short_title"]') == 2
+    assert '["title"]' not in rendered
     link = rendered.index('to:"#"')
     assert rendered.index('"completed"') < link
     handler = rendered.index("history_state.download_file")
@@ -214,6 +222,7 @@ def test_history_shows_the_table_of_the_downloads_and_the_dialog():
     rendered = str(pages.history())
     assert "RadixThemesTable.Root" in rendered
     headers = (
+        "ID",
         "Video",
         "Status",
         "Speed",
@@ -222,12 +231,12 @@ def test_history_shows_the_table_of_the_downloads_and_the_dialog():
         "Quality",
         "Codec / Format",
         "File Size",
-        "Requested",
         "Actions",
     )
     positions = [rendered.index(f'"{header}"') for header in headers]
     assert positions == sorted(positions)
     assert rendered.count("RadixThemesTable.ColumnHeaderCell") == len(headers)
+    assert '"Requested"' not in rendered
     assert "RadixThemesAlertDialog.Root" in rendered
     assert "history_state.is_deleting" in rendered
 

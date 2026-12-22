@@ -550,6 +550,7 @@ def test_history_entry_describes_a_download_of_an_analyzed_format(user):
         progress_label="",
         quality="",
         retain=False,
+        short_title=TEST_URL,
         size="",
         speed="",
         started_at=None,
@@ -580,6 +581,30 @@ def test_history_entry_describes_a_quick_download_of_the_video(user):
         "MKV",
         "720p",
     )
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("", TEST_URL),
+        ("Me at the zoo", "Me at the zoo"),
+        ("t" * state.HISTORY_TITLE_LENGTH, "t" * state.HISTORY_TITLE_LENGTH),
+        ("t" * (state.HISTORY_TITLE_LENGTH + 1), "t" * state.HISTORY_TITLE_LENGTH + "..."),
+        ("0123456789" * 20, "0123456789" * 8 + "..."),
+    ],
+)
+def test_history_entry_cuts_a_long_title_for_the_history_only(user, title, expected):
+    assert state.HISTORY_TITLE_LENGTH == 80
+    entry = state._history_entry(_quick_download(ytdlp.KIND_VIDEO, title=title))
+    assert entry.short_title == expected
+    assert entry.title == (title or TEST_URL)
+
+
+def test_history_entry_cuts_a_long_url_without_a_title(user):
+    url = TEST_URL + "&list=" + "x" * state.HISTORY_TITLE_LENGTH
+    entry = state._history_entry(_quick_download(ytdlp.KIND_VIDEO, url=url))
+    assert entry.short_title == url[: state.HISTORY_TITLE_LENGTH] + "..."
+    assert entry.title == entry.url == url
 
 
 @pytest.mark.parametrize("kind", [ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO, "other"])

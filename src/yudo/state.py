@@ -31,6 +31,8 @@ FORMAT_FIELD = "format"
 HISTORY_PAGE_SIZE = 20
 HISTORY_REFRESH_SECONDS = 2
 HISTORY_ROUTE = "/history"
+# the history shows this many characters of the title of a video, at most
+HISTORY_TITLE_LENGTH = 80
 HOME_ROUTE = "/"
 INFO_ROUTE = "/downloads"
 KIND_LABELS = {"video": "Video", "audio": "Audio only"}
@@ -71,6 +73,8 @@ class HistoryEntry:
         progress_label: The part of the file that was downloaded, like ``42%``, if known.
         quality: The quality, for a quick download.
         retain: Whether the file is retained, instead of being deleted after 1 hour.
+        short_title: The title, cut after ``HISTORY_TITLE_LENGTH`` characters,
+            and followed by ``...`` if it is longer.
         size: The size of the downloaded file, like ``3.1 MB``, once the download completed.
         speed: The speed of the download, like ``1.6 MB/s``, while it runs, if known.
         started_at: When the download started to run, in seconds since the epoch.
@@ -93,6 +97,7 @@ class HistoryEntry:
     progress_label: str
     quality: str
     retain: bool
+    short_title: str
     size: str
     speed: str
     started_at: int | None
@@ -151,6 +156,8 @@ def _history_entry(download: downloads.Download) -> HistoryEntry:
         format_label = VIDEO_FORMAT_LABELS.get(download.format, download.format)
         quality = VIDEO_QUALITY_LABELS.get(download.quality, download.quality)
     speed = ytdlp.size_label(download.speed_bytes_per_second or 0)
+    title = download.title or download.url
+    is_long = len(title) > HISTORY_TITLE_LENGTH
     return HistoryEntry(
         codec=codec,
         completed_at=download.completed_at,
@@ -166,11 +173,12 @@ def _history_entry(download: downloads.Download) -> HistoryEntry:
         progress_label="" if download.progress_percent is None else f"{download.progress_percent}%",
         quality=quality,
         retain=download.retain,
+        short_title=f"{title[:HISTORY_TITLE_LENGTH]}..." if is_long else title,
         size=ytdlp.size_label(download.file_size or 0),
         speed=f"{speed}/s" if speed and is_running else "",
         started_at=download.started_at,
         status=download.status,
-        title=download.title or download.url,
+        title=title,
         url=download.url,
     )
 
