@@ -21,8 +21,8 @@ and to download it, as a video file or as an audio-only file.
 
 - User authentication: the application asks for a username and a password,
   and keeps the user signed in for 7 days
-- Analysis of a URL supported by `yt-dlp`: the available video formats,
-  or audio-only formats, are listed from the best quality to the worst
+- Analysis of a URL supported by `yt-dlp`: the available video formats
+  and audio-only formats are listed in two panels, from the best quality to the worst
 - Download of the URL in the chosen format, in background,
   with an optional name for the output file;
   a video format without audio gets the best audio track added

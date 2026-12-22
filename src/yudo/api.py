@@ -35,7 +35,7 @@ INVALID_DOWNLOAD_ERROR = (
     'The body must be a JSON object with the "url", "kind", and "format_id" strings, '
     'and optionally the "file_name" string and the "retain" boolean.'
 )
-INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" and "kind" strings.'
+INVALID_FORMATS_ERROR = 'The body must be a JSON object with the "url" string.'
 INVALID_PAGINATION_ERROR = 'The "limit" and "offset" query parameters must be integers.'
 INVALID_TOKEN_ERROR = "Missing, invalid, or expired token."
 LIMIT_PARAM = "limit"
@@ -267,12 +267,11 @@ class FormatsEndpoint(HTTPEndpoint):
         """List the formats that a URL can be downloaded in.
 
         Args:
-            request: The request, whose body is a JSON object
-                with the ``url`` and ``kind`` strings.
+            request: The request, whose body is a JSON object with the ``url`` string.
 
         Returns:
-            The title and the duration of the video,
-            and its formats of the kind, the best quality first.
+            The title and the duration of the video, and its video formats
+            and audio-only formats, the best quality first.
 
         Raises:
             HTTPException: With status 400 if the body is malformed, 401 if the token
@@ -281,12 +280,11 @@ class FormatsEndpoint(HTTPEndpoint):
         require_user(request)
         body = await _get_json_object(request, INVALID_FORMATS_ERROR)
         url = body.get("url")
-        kind = body.get("kind")
-        if not isinstance(url, str) or not isinstance(kind, str):
+        if not isinstance(url, str):
             raise HTTPException(status_code=400, detail=INVALID_FORMATS_ERROR)
         try:
             # the analysis takes seconds: do not block the other requests meanwhile
-            analysis = await asyncio.to_thread(ytdlp.analyze, url, kind)
+            analysis = await asyncio.to_thread(ytdlp.analyze, url)
         except ValueError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
         except ytdlp.YtdlpError as err:

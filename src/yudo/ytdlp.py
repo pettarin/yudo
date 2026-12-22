@@ -36,18 +36,18 @@ class Analysis:
     """The formats available for a URL.
 
     Attributes:
+        audio_formats: The audio-only formats, the best quality first.
         duration_seconds: The duration, in seconds, if known.
-        formats: The formats of the requested kind, the best quality first.
-        kind: The kind of the formats: ``audio`` (audio only) or ``video``.
         title: The title of the video.
         url: The URL.
+        video_formats: The video formats, the best quality first.
     """
 
+    audio_formats: list["Format"]
     duration_seconds: int | None
-    formats: list["Format"]
-    kind: str
     title: str
     url: str
+    video_formats: list["Format"]
 
 
 @dataclass(frozen=True)
@@ -214,6 +214,24 @@ def _format(info: dict[str, Any], kind: str) -> Format:
     )
 
 
+def _formats(info: dict[str, Any], kind: str) -> list[Format]:
+    """List the formats of a kind that a video can be downloaded in.
+
+    Args:
+        info: The video, as described by yt-dlp.
+        kind: The kind of the formats: ``audio`` (audio only) or ``video``.
+
+    Returns:
+        The formats of the kind, the best quality first: for a video, the highest
+        resolution, frame rate, and bitrate; for an audio, the highest bitrate and
+        sample rate. Equal formats are in the order of preference of yt-dlp.
+    """
+    # yt-dlp lists the formats from the worst to the best
+    candidates = [fmt for fmt in reversed(info.get("formats") or []) if _is_kind(fmt, kind)]
+    candidates.sort(key=_audio_sort_key if kind == KIND_AUDIO else _video_sort_key, reverse=True)
+    return [_format(fmt, kind) for fmt in candidates]
+
+
 def _is_kind(info: dict[str, Any], kind: str) -> bool:
     """Check whether a format is of a kind.
 
@@ -329,23 +347,22 @@ def _video_sort_key(info: dict[str, Any]) -> tuple[float, float, float, float]:
     )
 
 
-def analyze(url: str, kind: str) -> Analysis:
+def analyze(url: str) -> Analysis:
     """List the formats that a URL can be downloaded in.
 
     Args:
         url: The URL of a video.
-        kind: The kind of the formats: ``audio`` (audio only) or ``video``.
 
     Returns:
-        The formats of the kind, the best quality first: for a video, the highest
-        resolution, frame rate, and bitrate; for an audio, the highest bitrate and
-        sample rate. Equal formats are in the order of preference of yt-dlp.
+        The video formats and the audio-only formats, the best quality first:
+        for a video, the highest resolution, frame rate, and bitrate; for an audio,
+        the highest bitrate and sample rate. Equal formats are in the order
+        of preference of yt-dlp. A URL can have no format of one of the two kinds.
 
     Raises:
-        ValueError: If the URL or the kind is not valid.
-        YtdlpError: If yt-dlp cannot analyze the URL, or it has no format of the kind.
+        ValueError: If the URL is not valid.
+        YtdlpError: If yt-dlp cannot analyze the URL, or it has no format.
     """
-    kind = validate_kind(kind)
     url = validate_url(url)
     try:
         with yt_dlp.YoutubeDL(_options()) as ydl:
@@ -353,19 +370,18 @@ def analyze(url: str, kind: str) -> Analysis:
     except YoutubeDLError as err:
         raise _error(err) from err
     _check_info(info)
-    # yt-dlp lists the formats from the worst to the best
-    candidates = [fmt for fmt in reversed(info.get("formats") or []) if _is_kind(fmt, kind)]
-    candidates.sort(key=_audio_sort_key if kind == KIND_AUDIO else _video_sort_key, reverse=True)
-    if not candidates:
-        msg = f"No {'audio-only' if kind == KIND_AUDIO else 'video'} format is available."
+    audio_formats = _formats(info, KIND_AUDIO)
+    video_formats = _formats(info, KIND_VIDEO)
+    if not audio_formats and not video_formats:
+        msg = "No format is available."
         raise YtdlpError(msg)
     duration = round(_number(info, "duration"))
     return Analysis(
+        audio_formats=audio_formats,
         duration_seconds=duration or None,
-        formats=[_format(fmt, kind) for fmt in candidates],
-        kind=kind,
         title=str(info.get("title") or ""),
         url=url,
+        video_formats=video_formats,
     )
 
 

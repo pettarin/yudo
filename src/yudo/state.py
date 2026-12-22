@@ -23,7 +23,6 @@ HISTORY_PAGE_SIZE = 20
 HISTORY_REFRESH_SECONDS = 3
 HISTORY_ROUTE = "/history"
 HOME_ROUTE = "/"
-KIND_FIELD = "kind"
 LOGIN_ERROR = "Invalid username or password."
 RETAIN_FIELD = "retain"
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
@@ -132,64 +131,64 @@ class DownloadState(AuthState):
 
     Attributes:
         analysis_error: Why the last analysis failed, if it did.
-        analyzed_kind: The kind of the listed formats: ``audio`` (audio only) or ``video``.
         analyzed_title: The title of the analyzed video.
         analyzed_url: The analyzed URL.
+        audio_formats: The audio-only formats that the analyzed URL can be downloaded in,
+            the best first.
         confirmation: The message confirming that the last download started, if it did.
         download_error: Why the last download did not start, if it did not.
-        formats: The formats that the analyzed URL can be downloaded in, the best first.
         is_analyzing: Whether an analysis is running.
+        video_formats: The video formats that the analyzed URL can be downloaded in,
+            the best first.
     """
 
     analysis_error: str = ""
-    analyzed_kind: str = ""
     analyzed_title: str = ""
     analyzed_url: str = ""
+    audio_formats: list[ytdlp.Format] = []
     confirmation: str = ""
     download_error: str = ""
-    formats: list[ytdlp.Format] = []
     is_analyzing: bool = False
+    video_formats: list[ytdlp.Format] = []
 
     @rx.event
     async def analyze(self, form_data: dict[str, str]) -> AsyncIterator[None]:
         """List the formats that the URL of the analysis form can be downloaded in.
 
         Args:
-            form_data: The fields of the analysis form: ``url`` and ``kind``.
+            form_data: The fields of the analysis form: ``url``.
 
         Yields:
             Nothing, to show that the analysis is running.
         """
         self.analysis_error = ""
-        self.analyzed_kind = ""
         self.analyzed_title = ""
         self.analyzed_url = ""
+        self.audio_formats = []
         self.confirmation = ""
         self.download_error = ""
-        self.formats = []
+        self.video_formats = []
         if not self._get_username():
             return
         self.is_analyzing = True
         yield
         try:
-            analysis = await asyncio.to_thread(
-                ytdlp.analyze,
-                str(form_data.get(URL_FIELD, "")),
-                str(form_data.get(KIND_FIELD, "")),
-            )
+            analysis = await asyncio.to_thread(ytdlp.analyze, str(form_data.get(URL_FIELD, "")))
         except (ValueError, ytdlp.YtdlpError) as err:
             self.analysis_error = str(err)
             return
         finally:
             self.is_analyzing = False
-        self.analyzed_kind = analysis.kind
         self.analyzed_title = analysis.title
         self.analyzed_url = analysis.url
-        self.formats = analysis.formats
+        self.audio_formats = analysis.audio_formats
+        self.video_formats = analysis.video_formats
 
     @rx.event
     def download(self, form_data: dict[str, str]) -> None:
         """Start the download of the analyzed URL, in the format of the download form.
+
+        The format tells its kind: no format is both a video and an audio-only one.
 
         Args:
             form_data: The fields of the download form: ``format``,
@@ -201,14 +200,18 @@ class DownloadState(AuthState):
         if not username:
             return
         format_id = str(form_data.get(FORMAT_FIELD, ""))
-        if format_id not in {fmt.id for fmt in self.formats}:
+        if format_id in {fmt.id for fmt in self.audio_formats}:
+            kind = ytdlp.KIND_AUDIO
+        elif format_id in {fmt.id for fmt in self.video_formats}:
+            kind = ytdlp.KIND_VIDEO
+        else:
             self.download_error = FORMAT_ERROR
             return
         try:
             download = downloads.create(
                 username,
                 self.analyzed_url,
-                self.analyzed_kind,
+                kind,
                 format_id,
                 file_name=str(form_data.get(FILE_NAME_FIELD, "")),
                 retain=str(form_data.get(RETAIN_FIELD, "")).strip().lower() in TRUE_VALUES,
@@ -227,7 +230,7 @@ class DownloadState(AuthState):
         Returns:
             Whether there are formats to choose from.
         """
-        return len(self.formats) > 0
+        return len(self.audio_formats) + len(self.video_formats) > 0
 
 
 class HistoryState(AuthState):

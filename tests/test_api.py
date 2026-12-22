@@ -16,7 +16,7 @@ AUTH_URL = api.API_PREFIX + api.AUTH_PATH
 DOWNLOADS_URL = api.API_PREFIX + api.DOWNLOADS_PATH
 DOWNLOAD_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO, "format_id": "18"}
 FILE_CONTENT = b"media"
-FORMATS_BODY = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
+FORMATS_BODY = {"url": TEST_URL}
 FORMATS_URL = api.API_PREFIX + api.FORMATS_PATH
 NO_STORE = "no-store"
 OTHER_USERNAME = "other"
@@ -609,19 +609,25 @@ def test_list_downloads_without_downloads(client, headers):
 
 
 def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):
-    response = client.post(
-        FORMATS_URL, headers=headers, json={"url": TEST_URL, "kind": ytdlp.KIND_AUDIO}
-    )
+    response = client.post(FORMATS_URL, headers=headers, json=FORMATS_BODY)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == NO_STORE
     body = response.json()
-    assert set(body) == {"duration_seconds", "formats", "kind", "title", "url"}
+    assert set(body) == {"audio_formats", "duration_seconds", "title", "url", "video_formats"}
     assert body["duration_seconds"] == 19
-    assert body["kind"] == ytdlp.KIND_AUDIO
     assert body["title"] == "Me at the zoo"
     assert body["url"] == TEST_URL
-    assert [fmt["id"] for fmt in body["formats"]] == ["140", "249", "139", "233"]
-    assert body["formats"][0] == {
+    assert [fmt["id"] for fmt in body["video_formats"]] == [
+        "299",
+        "137",
+        "hls-720",
+        "18",
+        "242",
+        "160",
+        "http-0",
+    ]
+    assert [fmt["id"] for fmt in body["audio_formats"]] == ["140", "249", "139", "233"]
+    assert body["audio_formats"][0] == {
         "audio_codec": "mp4a",
         "bitrate_kbps": 130,
         "ext": "m4a",
@@ -645,10 +651,9 @@ def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):
         b"not JSON",
         b"[]",
         b"{}",
-        b'{"url": "https://example.com/v"}',
         b'{"kind": "video"}',
-        b'{"url": 1, "kind": "video"}',
-        b'{"url": "https://example.com/v", "kind": null}',
+        b'{"url": 1}',
+        b'{"url": null}',
     ],
 )
 def test_list_formats_rejects_a_malformed_body(client, headers, fake_ytdlp, content):
@@ -666,14 +671,10 @@ def test_list_formats_rejects_a_url_that_cannot_be_analyzed(client, headers, moc
     assert response.headers["Cache-Control"] == NO_STORE
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [("url", "file:///etc/passwd", "URL"), ("kind", "both", "kind")],
-)
-def test_list_formats_rejects_invalid_values(client, headers, fake_ytdlp, field, value, message):
-    response = client.post(FORMATS_URL, headers=headers, json=FORMATS_BODY | {field: value})
+def test_list_formats_rejects_an_invalid_url(client, headers, fake_ytdlp):
+    response = client.post(FORMATS_URL, headers=headers, json={"url": "file:///etc/passwd"})
     assert response.status_code == 400
-    assert message in response.json()["error"]
+    assert "URL" in response.json()["error"]
     assert fake_ytdlp.calls == []
 
 

@@ -14,7 +14,9 @@ from yudo import ytdlp
 
 
 def _formats_by_id(kind: str) -> dict[str, ytdlp.Format]:
-    return {fmt.id: fmt for fmt in ytdlp.analyze(TEST_URL, kind).formats}
+    analysis = ytdlp.analyze(TEST_URL)
+    formats = analysis.audio_formats if kind == ytdlp.KIND_AUDIO else analysis.video_formats
+    return {fmt.id: fmt for fmt in formats}
 
 
 def test_analyze_describes_the_audio_formats(fake_ytdlp):
@@ -40,9 +42,8 @@ def test_analyze_describes_the_audio_formats(fake_ytdlp):
 
 
 def test_analyze_describes_the_video(fake_ytdlp):
-    analysis = ytdlp.analyze(f"  {TEST_URL}\n", ytdlp.KIND_VIDEO)
+    analysis = ytdlp.analyze(f"  {TEST_URL}\n")
     assert analysis.duration_seconds == 19
-    assert analysis.kind == ytdlp.KIND_VIDEO
     assert analysis.title == "Me at the zoo"
     assert analysis.url == TEST_URL
 
@@ -77,7 +78,7 @@ def test_analyze_describes_the_video_formats(fake_ytdlp):
 
 
 def test_analyze_does_not_download(fake_ytdlp):
-    ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+    ytdlp.analyze(TEST_URL)
     assert fake_ytdlp.calls == [(TEST_URL, False)]
     assert fake_ytdlp.options["js_runtimes"] == {"deno": {}, "node": {}}
     assert fake_ytdlp.options["noplaylist"] is True
@@ -87,13 +88,40 @@ def test_analyze_does_not_download(fake_ytdlp):
 
 
 def test_analyze_lists_the_audio_formats_from_the_best(fake_ytdlp):
-    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_AUDIO).formats
+    formats = ytdlp.analyze(TEST_URL).audio_formats
     # same bitrate: the highest sample rate first; unknown bitrate: last
     assert [fmt.id for fmt in formats] == ["140", "249", "139", "233"]
 
 
+@pytest.mark.parametrize(
+    ("formats", "audio_ids", "video_ids"),
+    [
+        ([{"format_id": "18", "vcodec": "avc1", "acodec": "mp4a"}], [], ["18"]),
+        ([{"format_id": "140", "vcodec": "none", "acodec": "mp4a"}], ["140"], []),
+    ],
+)
+def test_analyze_lists_the_formats_of_the_only_kind_of_a_video(
+    fake_ytdlp, formats, audio_ids, video_ids
+):
+    fake_ytdlp.info["formats"] = formats
+    analysis = ytdlp.analyze(TEST_URL)
+    assert [fmt.id for fmt in analysis.audio_formats] == audio_ids
+    assert [fmt.id for fmt in analysis.video_formats] == video_ids
+
+
+def test_analyze_lists_the_formats_of_the_two_kinds_with_one_request(fake_ytdlp):
+    analysis = ytdlp.analyze(TEST_URL)
+    audio_ids = {fmt.id for fmt in analysis.audio_formats}
+    video_ids = {fmt.id for fmt in analysis.video_formats}
+    assert audio_ids
+    assert video_ids
+    # the identifier of a format tells its kind
+    assert audio_ids.isdisjoint(video_ids)
+    assert fake_ytdlp.calls == [(TEST_URL, False)]
+
+
 def test_analyze_lists_the_video_formats_from_the_best(fake_ytdlp):
-    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO).formats
+    formats = ytdlp.analyze(TEST_URL).video_formats
     # same resolution: the highest frame rate, then the highest bitrate, first;
     # no storyboard, no audio-only format, no format whose identifier cannot be selected
     assert [fmt.id for fmt in formats] == ["299", "137", "hls-720", "18", "242", "160", "http-0"]
@@ -104,49 +132,43 @@ def test_analyze_prefers_the_formats_that_yt_dlp_prefers_when_they_are_equal(fak
         {"format_id": "worse", "vcodec": "vp9", "acodec": "none", "height": 720},
         {"format_id": "better", "vcodec": "av01", "acodec": "none", "height": 720},
     ]
-    formats = ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO).formats
+    formats = ytdlp.analyze(TEST_URL).video_formats
     assert [fmt.id for fmt in formats] == ["better", "worse"]
 
 
 def test_analyze_rejects_a_live_stream(fake_ytdlp):
     fake_ytdlp.info["is_live"] = True
     with pytest.raises(ytdlp.YtdlpError, match="Live streams"):
-        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+        ytdlp.analyze(TEST_URL)
 
 
 @pytest.mark.parametrize("info", [{"_type": "playlist"}, {"entries": []}])
 def test_analyze_rejects_a_playlist(fake_ytdlp, info):
     fake_ytdlp.info = info
     with pytest.raises(ytdlp.YtdlpError, match="Playlists"):
-        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+        ytdlp.analyze(TEST_URL)
 
 
 def test_analyze_rejects_a_url_that_yt_dlp_cannot_analyze(fake_ytdlp):
     fake_ytdlp.error = DownloadError("ERROR: [generic] Unsupported URL")
     with pytest.raises(ytdlp.YtdlpError) as error:
-        ytdlp.analyze(TEST_URL, ytdlp.KIND_VIDEO)
+        ytdlp.analyze(TEST_URL)
     assert str(error.value) == "[generic] Unsupported URL"
 
 
 @pytest.mark.parametrize(
-    ("kind", "formats", "message"),
+    "formats",
     [
-        (ytdlp.KIND_AUDIO, [{"format_id": "18", "vcodec": "avc1", "acodec": "mp4a"}], "audio-only"),
-        (ytdlp.KIND_VIDEO, [{"format_id": "140", "vcodec": "none", "acodec": "mp4a"}], "video"),
-        (ytdlp.KIND_VIDEO, None, "video"),
+        None,
+        [],
+        [{"format_id": "sb0", "vcodec": "none", "acodec": "none"}],
+        [{"format_id": "dash video=1", "vcodec": "avc1", "acodec": "none"}],
     ],
 )
-def test_analyze_rejects_a_video_without_formats_of_the_kind(fake_ytdlp, kind, formats, message):
+def test_analyze_rejects_a_video_without_formats(fake_ytdlp, formats):
     fake_ytdlp.info["formats"] = formats
-    with pytest.raises(ytdlp.YtdlpError, match=f"No {message} format"):
-        ytdlp.analyze(TEST_URL, kind)
-
-
-@pytest.mark.parametrize("kind", ["", "Video", "both"])
-def test_analyze_rejects_an_invalid_kind(fake_ytdlp, kind):
-    with pytest.raises(ValueError, match="kind"):
-        ytdlp.analyze(TEST_URL, kind)
-    assert fake_ytdlp.calls == []
+    with pytest.raises(ytdlp.YtdlpError, match="No format is available"):
+        ytdlp.analyze(TEST_URL)
 
 
 @pytest.mark.parametrize(
@@ -163,7 +185,7 @@ def test_analyze_rejects_an_invalid_kind(fake_ytdlp, kind):
 )
 def test_analyze_rejects_an_invalid_url(fake_ytdlp, url):
     with pytest.raises(ValueError, match="URL"):
-        ytdlp.analyze(url, ytdlp.KIND_VIDEO)
+        ytdlp.analyze(url)
     assert fake_ytdlp.calls == []
 
 

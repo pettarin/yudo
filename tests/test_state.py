@@ -12,8 +12,27 @@ from yudo import api, auth, db, downloads, state, ytdlp
 from yudo.state import AuthState, DownloadState, HistoryState
 
 ANALYSIS = ytdlp.Analysis(
+    audio_formats=[
+        ytdlp.Format(
+            audio_codec="mp4a",
+            bitrate_kbps=None,
+            ext="m4a",
+            fps=None,
+            has_audio=True,
+            id=format_id,
+            label=f"label of {format_id}",
+            note="",
+            resolution="",
+            sample_rate_hz=None,
+            size_bytes=None,
+            video_codec="",
+        )
+        for format_id in ("140", "139")
+    ],
     duration_seconds=19,
-    formats=[
+    title="Me at the zoo",
+    url=TEST_URL,
+    video_formats=[
         ytdlp.Format(
             audio_codec="",
             bitrate_kbps=None,
@@ -30,11 +49,8 @@ ANALYSIS = ytdlp.Analysis(
         )
         for format_id in ("137", "18")
     ],
-    kind=ytdlp.KIND_VIDEO,
-    title="Me at the zoo",
-    url=TEST_URL,
 )
-ANALYSIS_FORM = {"url": TEST_URL, "kind": ytdlp.KIND_VIDEO}
+ANALYSIS_FORM = {"url": TEST_URL}
 BACKEND_URL = "http://localhost:8000/"
 
 
@@ -51,10 +67,10 @@ def download_state(auth_state, user, mocker) -> DownloadState:
     auth_state.username = user
     mocker.patch.object(downloads, "start")
     download_state = auth_state.substates[DownloadState.get_name()]
-    download_state.analyzed_kind = ANALYSIS.kind
     download_state.analyzed_title = ANALYSIS.title
     download_state.analyzed_url = ANALYSIS.url
-    download_state.formats = ANALYSIS.formats
+    download_state.audio_formats = ANALYSIS.audio_formats
+    download_state.video_formats = ANALYSIS.video_formats
     return download_state
 
 
@@ -113,32 +129,33 @@ async def test_analyze_clears_the_previous_analysis(download_state, mocker):
     mocker.patch.object(ytdlp, "analyze", side_effect=ytdlp.YtdlpError("Unsupported URL"))
     await _analyze(download_state, ANALYSIS_FORM)
     assert download_state.analysis_error == "Unsupported URL"
-    assert download_state.analyzed_kind == ""
     assert download_state.analyzed_title == ""
     assert download_state.analyzed_url == ""
+    assert download_state.audio_formats == []
     assert download_state.confirmation == ""
     assert download_state.download_error == ""
-    assert download_state.formats == []
+    assert download_state.video_formats == []
     assert not download_state.has_formats
     assert not download_state.is_analyzing
 
 
-async def test_analyze_lists_the_formats(download_state, mocker):
+async def test_analyze_lists_the_formats_of_the_two_kinds(download_state, mocker):
     download_state.analysis_error = "error"
-    download_state.formats = []
+    download_state.audio_formats = []
+    download_state.video_formats = []
     analyze = mocker.patch.object(ytdlp, "analyze", return_value=ANALYSIS)
-    assert await _analyze(download_state, {"url": TEST_URL, "kind": ytdlp.KIND_AUDIO}) == [True]
-    analyze.assert_called_once_with(TEST_URL, ytdlp.KIND_AUDIO)
+    assert await _analyze(download_state, ANALYSIS_FORM) == [True]
+    analyze.assert_called_once_with(TEST_URL)
     assert download_state.analysis_error == ""
-    assert download_state.analyzed_kind == ANALYSIS.kind
     assert download_state.analyzed_title == ANALYSIS.title
     assert download_state.analyzed_url == ANALYSIS.url
-    assert download_state.formats == ANALYSIS.formats
+    assert download_state.audio_formats == ANALYSIS.audio_formats
+    assert download_state.video_formats == ANALYSIS.video_formats
     assert download_state.has_formats
     assert not download_state.is_analyzing
 
 
-@pytest.mark.parametrize("form_data", [{}, {"url": "not a URL", "kind": ytdlp.KIND_VIDEO}])
+@pytest.mark.parametrize("form_data", [{}, {"url": "not a URL"}])
 async def test_analyze_rejects_invalid_values(download_state, fake_ytdlp, form_data):
     await _analyze(download_state, form_data)
     assert download_state.analysis_error != ""
@@ -252,7 +269,7 @@ def test_download_file_without_the_url_of_the_backend(history_state, user):
 
 
 def test_download_rejects_a_format_that_was_not_listed(download_state, user):
-    for form_data in ({}, {"format": "140"}, {"format": "best"}):
+    for form_data in ({}, {"format": "251"}, {"format": "best"}):
         download_state.download(form_data)
         assert download_state.download_error == state.FORMAT_ERROR
         assert download_state.confirmation == ""
@@ -283,7 +300,7 @@ def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
     download_state.download({"format": "18"})
     (download,) = downloads.list_for_user(user)
     assert download.url == ANALYSIS.url
-    assert download.kind == ANALYSIS.kind
+    assert download.kind == ytdlp.KIND_VIDEO
     assert download.format_id == "18"
     assert download.title == ANALYSIS.title
     assert download.file_name == ""
@@ -292,6 +309,26 @@ def test_download_starts_the_download_of_the_analyzed_url(download_state, user):
     downloads.start.assert_called_once_with(download.id)
     assert download_state.confirmation == state.DOWNLOAD_STARTED + ANALYSIS.title
     assert download_state.download_error == ""
+    assert download_state.has_formats
+
+
+@pytest.mark.parametrize(
+    ("format_id", "kind"), [("140", ytdlp.KIND_AUDIO), ("137", ytdlp.KIND_VIDEO)]
+)
+def test_download_tells_the_kind_from_the_format(download_state, user, format_id, kind):
+    download_state.download({"format": format_id})
+    (download,) = downloads.list_for_user(user)
+    assert download.format_id == format_id
+    assert download.kind == kind
+    assert download_state.download_error == ""
+
+
+@pytest.mark.parametrize("kind", [ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO])
+def test_has_formats_with_the_formats_of_one_kind_only(download_state, kind):
+    if kind == ytdlp.KIND_AUDIO:
+        download_state.video_formats = []
+    else:
+        download_state.audio_formats = []
     assert download_state.has_formats
 
 

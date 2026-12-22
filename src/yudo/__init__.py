@@ -4,7 +4,7 @@
 :license: GNU General Public License v3.0 (see the LICENSE file for details)
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __author__ = "Alberto Pettarin"
 __email__ = "alberto@albertopettarin.it"
 

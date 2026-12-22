@@ -8,7 +8,7 @@ import reflex as rx
 
 from yudo import api, downloads, pages, state
 from yudo.app import app
-from yudo.state import HistoryState
+from yudo.state import DownloadState, HistoryState
 
 
 def _submit_handler(card: rx.Component) -> str:
@@ -17,16 +17,12 @@ def _submit_handler(card: rx.Component) -> str:
     return str(form.event_triggers["on_submit"])
 
 
-def test_analysis_form_asks_for_the_url_and_the_kind():
+def test_analysis_form_asks_for_the_url_only():
     rendered = str(pages.analysis_form())
     assert 'name:"url"' in rendered
     assert 'type:"url"' in rendered
-    assert "RadioGroup.Root" in rendered
-    assert 'name:"kind"' in rendered
-    assert 'defaultValue:"video"' in rendered
-    assert 'value:"video"' in rendered
-    assert 'value:"audio"' in rendered
-    assert "Audio only" in rendered
+    assert "RadioGroup" not in rendered
+    assert "Audio only" not in rendered
     assert "Analyze" in rendered
     assert "download_state.is_analyzing" in rendered
     assert "download_state.analysis_error" in rendered
@@ -53,17 +49,41 @@ def test_app_serves_the_index_page():
 def test_download_form_asks_for_the_format_the_file_name_and_the_retention():
     rendered = str(pages.download_form())
     assert "download_state.analyzed_title" in rendered
-    assert "download_state.formats" in rendered
-    assert "RadioGroup.Root" in rendered
     assert 'name:"format"' in rendered
-    assert 'name:"file_name"' in rendered
-    assert "Checkbox" in rendered
+    assert rendered.count('name:"file_name"') == 1
+    assert rendered.count("Checkbox") == 1
     assert 'name:"retain"' in rendered
     assert "deleted 1 hour after" in rendered
+    assert rendered.count('type:"submit"') == 1
     assert "Download" in rendered
     assert "download_state.download_error" in rendered
     assert "download_state.confirmation" in rendered
     assert "DownloadState.download" in _submit_handler(pages.download_form())
+
+
+def test_download_form_shows_the_two_panels_in_one_group_of_formats():
+    rendered = str(pages.download_form())
+    # one group: a format of a panel cannot be chosen together with one of the other panel
+    assert rendered.count("RadioGroup.Root") == 1
+    assert rendered.count("RadioGroup.Item") == 2
+    assert rendered.index('"Video"') < rendered.index('"Audio only"')
+    assert rendered.index("download_state.video_formats") < rendered.index(
+        "download_state.audio_formats"
+    )
+    assert "No video format is available." in rendered
+    assert "No audio-only format is available." in rendered
+
+
+def test_formats_panel_lists_the_formats_or_tells_that_there_are_none():
+    rendered = str(pages.formats_panel("Title", DownloadState.audio_formats, "Nothing here."))
+    assert '"Title"' in rendered
+    assert "isTrue(" in rendered
+    assert "download_state.audio_formats" in rendered
+    assert "RadioGroup.Item" in rendered
+    assert '?.["id"]' in rendered
+    assert '?.["label"]' in rendered
+    assert "ScrollArea" in rendered
+    assert '"Nothing here."' in rendered
 
 
 def test_header_shows_the_button_that_opens_the_other_view():

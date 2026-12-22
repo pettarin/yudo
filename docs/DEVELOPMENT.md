@@ -47,8 +47,9 @@ Run the commands from the root directory of the project, which contains `rxconfi
 ```
 
 Then open `http://localhost:3000`: the login dialog is the default view.
-After signing in, submit the URL of a video and choose between video and audio only:
-"Analyze" lists the available formats, "Download" starts the download in background.
+After signing in, submit the URL of a video: "Analyze" lists the available formats,
+in a "Video" panel and an "Audio only" panel; choose one format,
+and "Download" starts the download in background.
 "History", in the header, lists the downloads and their status,
 with a "Download" button to save the file of each completed one.
 
@@ -100,7 +101,9 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
 
 ## Downloads
 
-- "Analyze" asks `yt-dlp` for the formats of the URL, without downloading anything.
+- "Analyze" asks `yt-dlp` for the formats of the URL, once, without downloading anything,
+  and lists both the video formats and the audio-only formats: a URL can have formats
+  of one kind only, and the analysis fails if it has none.
   The video formats are sorted by resolution, frame rate, and bitrate;
   the audio-only formats by bitrate and sample rate; always from the best to the worst.
 - A video format without audio track is downloaded together with the best audio track,
@@ -143,14 +146,16 @@ $ curl -X POST http://localhost:8000/api/v1/auth \
        -d '{"username": "yudo", "password": "yudo"}'
 {"access_token":"<token>","expires_in":604800,"token_type":"Bearer"}
 
-# List the video formats of a URL, the best first ("kind" can be "video" or "audio")
+# List the video formats and the audio-only formats of a URL, the best first
 $ curl -X POST http://localhost:8000/api/v1/formats \
        -H 'Authorization: Bearer <token>' \
-       -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "video"}'
-{"duration_seconds":19,"formats":[{"id":"18","label":"320x240 · 15 fps · mp4 · ...",...},...],
- "kind":"video","title":"...","url":"https://www.youtube.com/watch?v=..."}
+       -d '{"url": "https://www.youtube.com/watch?v=..."}'
+{"audio_formats":[{"id":"140","label":"130 kbps · 44.1 kHz · m4a · ...",...},...],
+ "duration_seconds":19,"title":"...","url":"https://www.youtube.com/watch?v=...",
+ "video_formats":[{"id":"18","label":"320x240 · 15 fps · mp4 · ...",...},...]}
 
-# Start the download of a format, in background
+# Start the download of a format, in background: "kind" is "video" for a format
+# of "video_formats", and "audio" for one of "audio_formats"
 $ curl -X POST http://localhost:8000/api/v1/downloads \
        -H 'Authorization: Bearer <token>' \
        -d '{"url": "https://www.youtube.com/watch?v=...", "kind": "video", "format_id": "18"}'
@@ -176,8 +181,8 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
 |-----------------------|----------------------------------------------------------|--------------------------------------------------------|
 | `POST /api/v1/auth`   | JSON object with the `username` and `password` strings   | `200`, with `access_token`, `expires_in` (seconds), and `token_type`; `400` if the body is malformed; `401` if the credentials are not valid |
 | `DELETE /api/v1/auth` | `Authorization: Bearer <token>` header                   | `204`, and the token is no longer valid; `401` if the token is missing, unknown, or expired |
-| `POST /api/v1/formats` | JSON object with the `url` and `kind` (`video` or `audio`) strings | `200`, with `title`, `duration_seconds`, `kind`, `url`, and `formats`, the best first; `400` if the body is malformed; `422` if the URL cannot be analyzed |
-| `POST /api/v1/downloads` | JSON object with the `url`, `kind`, and `format_id` strings, and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
+| `POST /api/v1/formats` | JSON object with the `url` string | `200`, with `title`, `duration_seconds`, `url`, and the `video_formats` and the `audio_formats`, the best first, either of which can be empty; `400` if the body is malformed; `422` if the URL cannot be analyzed |
+| `POST /api/v1/downloads` | JSON object with the `url`, `kind` (`video` or `audio`), and `format_id` strings, and optionally the `file_name` string and the `retain` boolean (default: `false`) | `202`, with the queued download, and its URL in the `Location` header; `400` if the body is malformed |
 | `GET /api/v1/downloads` | Optional query parameters: `status` (one or more statuses, repeated or separated by commas), `limit` (at least 1; default: no limit), and `offset` (default: 0) | `200`, with the `downloads` of the user in the statuses, the most recent first, their `total` number, and the `limit` (`null` if none) and the `offset` of the request; `400` if a query parameter is not valid |
 | `GET /api/v1/downloads/{id}` | | `200`, with the download; `404` if it does not exist or it is the one of another user |
 | `GET /api/v1/downloads/{id}/file` | Optional `Range` header, to get a part of the file | `200` with the file, as an attachment with its name, or `206` with the part; `404` if the download does not exist or it is the one of another user; `409` if the download is not `completed`; `410` if the file was deleted |

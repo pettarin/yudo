@@ -15,6 +15,7 @@ APP_NAME = "yudo"
 DIALOG_WIDTH = "22em"
 FILE_NAME_INPUT_ID = "file-name"
 FORMATS_MAX_HEIGHT = "22em"
+FORMATS_SCROLLBAR_GUTTER = "1em"
 HISTORY_TITLE = "History"
 PAGE_WIDTH = "46em"
 PASSWORD_INPUT_ID = "password"
@@ -96,7 +97,7 @@ def _page(view: rx.Component) -> rx.Component:
 
 
 def analysis_form() -> rx.Component:
-    """Create the form asking for the URL to analyze, and for the kind of its formats.
+    """Create the form asking for the URL to analyze.
 
     Returns:
         The form.
@@ -117,16 +118,6 @@ def analysis_form() -> rx.Component:
                         width="100%",
                     ),
                 ),
-                rx.radio_group.root(
-                    rx.flex(
-                        rx.radio_group.item("Video", value=ytdlp.KIND_VIDEO),
-                        rx.radio_group.item("Audio only", value=ytdlp.KIND_AUDIO),
-                        spacing="4",
-                    ),
-                    aria_label="What to download",
-                    default_value=ytdlp.KIND_VIDEO,
-                    name=state.KIND_FIELD,
-                ),
                 rx.button("Analyze", loading=DownloadState.is_analyzing, type="submit"),
                 _callout(DownloadState.analysis_error, "red", "triangle_alert", "alert"),
                 spacing="4",
@@ -142,35 +133,39 @@ def download_form() -> rx.Component:
     """Create the form asking for the format to download, the file name, and the retention.
 
     Returns:
-        The form.
+        The form, with a panel of the video formats and one of the audio-only formats:
+        only one format can be chosen, in either panel.
     """
     return rx.card(
         rx.form(
             rx.vstack(
                 rx.heading(DownloadState.analyzed_title, as_="h2", size="4"),
                 rx.text(
-                    rx.cond(
-                        DownloadState.analyzed_kind == ytdlp.KIND_AUDIO,
-                        "Audio-only formats",
-                        "Video formats",
-                    ),
-                    ", the best quality first",
+                    "Choose one format: each panel lists the best quality first",
                     color_scheme="gray",
                     size="2",
                 ),
-                rx.scroll_area(
-                    rx.radio_group.root(
-                        rx.foreach(
-                            DownloadState.formats,
-                            lambda fmt: rx.radio_group.item(fmt.label, value=fmt.id),
+                # one group for both the panels, so that only one format can be chosen
+                rx.radio_group.root(
+                    rx.grid(
+                        formats_panel(
+                            "Video",
+                            DownloadState.video_formats,
+                            "No video format is available.",
                         ),
-                        aria_label="Format",
-                        name=state.FORMAT_FIELD,
-                        required=True,
+                        formats_panel(
+                            "Audio only",
+                            DownloadState.audio_formats,
+                            "No audio-only format is available.",
+                        ),
+                        columns=rx.breakpoints(initial="1", sm="2"),
+                        spacing="4",
+                        width="100%",
                     ),
-                    max_height=FORMATS_MAX_HEIGHT,
-                    scrollbars="vertical",
-                    type="auto",
+                    aria_label="Format",
+                    name=state.FORMAT_FIELD,
+                    required=True,
+                    width="100%",
                 ),
                 _field(
                     "File name (optional)",
@@ -195,6 +190,43 @@ def download_form() -> rx.Component:
             on_submit=DownloadState.download,
         ),
         size="3",
+        width="100%",
+    )
+
+
+def formats_panel(title: str, formats: list[ytdlp.Format], empty_message: str) -> rx.Component:
+    """Create a panel of the download form, listing the formats of a kind.
+
+    Args:
+        title: The title of the panel.
+        formats: The formats of the kind, the best first.
+        empty_message: What the panel says when there is no format of the kind.
+
+    Returns:
+        The panel, to be put in the radio group of the download form.
+    """
+    return rx.card(
+        rx.vstack(
+            rx.heading(title, as_="h3", size="3"),
+            rx.cond(
+                formats,
+                rx.scroll_area(
+                    rx.vstack(
+                        rx.foreach(
+                            formats, lambda fmt: rx.radio_group.item(fmt.label, value=fmt.id)
+                        ),
+                        # the scrollbar is drawn over the right edge of the list
+                        padding_right=FORMATS_SCROLLBAR_GUTTER,
+                        spacing="2",
+                    ),
+                    max_height=FORMATS_MAX_HEIGHT,
+                    scrollbars="vertical",
+                    type="auto",
+                ),
+                rx.text(empty_message, color_scheme="gray", size="2"),
+            ),
+            spacing="3",
+        ),
         width="100%",
     )
 
