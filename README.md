@@ -39,6 +39,7 @@ and to download it, as a video file or as an audio-only file.
 - For each download of the history: save its file (also by clicking its title),
   open the original URL, see its details in a page of its own, or delete it
 - Deletion of a download and of its file, which also stops a download that is running
+- Selection of several downloads in the history, to save their files or to delete them at once
 - REST API, beneath the Web application, to get a token, list the formats of a URL,
   start a download, check its status and its progress, list the downloads by status,
   one page at a time, fetch the downloaded files, and delete the downloads

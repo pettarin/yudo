@@ -4,6 +4,8 @@
 :license: GNU General Public License v3.0 (see the LICENSE file for details)
 """
 
+import json
+
 import pytest
 from reflex.istate.data import RouterData
 
@@ -124,6 +126,11 @@ def _create_downloads(username: str, count: int) -> list[downloads.Download]:
 def _entries(created: list[downloads.Download]) -> list[HistoryEntry]:
     """Describe some downloads as the history shows them."""
     return [state._history_entry(download) for download in created]
+
+
+def _delete_all_downloads() -> None:
+    with db.connect() as connection:
+        connection.execute("DELETE FROM downloads")
 
 
 def _expire_sessions() -> None:
@@ -361,6 +368,74 @@ def test_cookie_secure_is_disabled_by_default(monkeypatch):
     assert not state._cookie_secure()
 
 
+def test_delete_selected_deletes_the_selected_downloads_and_their_files(history_state, user):
+    kept, second, first = _create_downloads(user, 3)
+    directories = [downloads.get_download_dir(download.id) for download in (first, second, kept)]
+    for directory in directories:
+        directory.mkdir(parents=True)
+        (directory / "zoo.mp4").write_bytes(b"media")
+    with db.connect() as connection:
+        # deleting a running download stops it
+        connection.execute(
+            "UPDATE downloads SET status = ? WHERE id = ?",
+            (downloads.STATUS_DOWNLOADING, second.id),
+        )
+    history_state.load()
+    history_state.select(first.id, True)
+    history_state.select(second.id, True)
+    history_state.delete_selected()
+    assert [directory.exists() for directory in directories] == [False, False, True]
+    assert history_state.entries == _entries([kept])
+    assert history_state.total == 1
+    assert history_state.selected_ids == []
+    assert not history_state.has_selection
+    assert not history_state.is_deleting
+
+
+def test_delete_selected_deletes_the_whole_page_and_shows_the_previous_one(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 2)
+    history_state.load()
+    history_state.next_page()
+    history_state.select_all(True)
+    history_state.delete_selected()
+    assert history_state.offset == 0
+    assert history_state.entries == _entries(created[: state.HISTORY_PAGE_SIZE])
+    assert history_state.total == state.HISTORY_PAGE_SIZE
+    assert not history_state.has_selection
+
+
+def test_delete_selected_does_not_delete_the_downloads_of_another_user(history_state, user):
+    (own,) = _create_downloads(user, 1)
+    auth.create_user("other", "secret")
+    other = downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
+    history_state.load()
+    # as a forged event could ask
+    history_state.selected_ids = [own.id, other.id]
+    history_state.delete_selected()
+    assert downloads.get("other", other.id) is not None
+    assert downloads.get(user, own.id) is None
+
+
+def test_delete_selected_signs_out_when_the_session_expired(auth_state, history_state, user):
+    (download,) = _create_downloads(user, 1)
+    history_state.load()
+    history_state.select(download.id, True)
+    _expire_sessions()
+    history_state.delete_selected()
+    assert not auth_state.is_authenticated
+    assert history_state.selected_ids == []
+    with db.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM downloads").fetchone() == (1,)
+
+
+def test_delete_selected_without_a_selection_deletes_nothing(history_state, user):
+    created = _create_downloads(user, 2)
+    history_state.load()
+    history_state.delete_selected()
+    assert history_state.entries == _entries(created)
+    assert history_state.total == 2
+
+
 def test_download_accepts_the_file_name_and_the_retention_of_the_request(download_state, user):
     download_state.file_name = " zoo "
     download_state.retain = True
@@ -432,6 +507,72 @@ def test_download_rejects_an_invalid_file_name(download_state, user):
     assert download_state.has_formats
     assert downloads.list_for_user(user) == []
     downloads.start.assert_not_called()
+
+
+def test_download_selected_keeps_the_selection_and_shows_the_changes(history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    history_state.select(download.id, True)
+    assert history_state.has_selected_files
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = ?", (downloads.STATUS_EXPIRED,))
+    # the file was deleted meanwhile
+    assert history_state.download_selected() is None
+    assert history_state.selected_ids == [download.id]
+    assert history_state.entries[0].status == downloads.STATUS_EXPIRED
+    assert not history_state.has_selected_files
+    assert history_state.has_selection
+
+
+def test_download_selected_makes_the_browser_ask_for_the_files_that_exist(history_state, user):
+    first = _complete_download(user)
+    (queued,) = _create_downloads(user, 1)
+    second = _complete_download(user)
+    not_selected = _complete_download(user)
+    history_state.load()
+    assert not history_state.has_selected_files
+    history_state.select(queued.id, True)
+    # a download that did not complete has no file
+    assert not history_state.has_selected_files
+    assert history_state.download_selected() is None
+    history_state.select(second.id, True)
+    history_state.select(first.id, True)
+    assert history_state.has_selected_files
+    script = _arguments(history_state.download_selected()).replace('\\"', '"')
+    # every file is opened in a hidden frame of its own, so that none stops another
+    urls = [
+        f"http://localhost:8000{api.get_file_route(download.id)}" for download in (first, second)
+    ]
+    assert json.dumps(urls) in script
+    assert script.count("http://localhost:8000") == 2
+    assert "createElement('iframe')" in script
+    assert "frame.style.display = 'none'" in script
+    assert f"frame.remove(), {state.SAVE_FRAME_SECONDS * 1000}" in script
+    assert history_state.selected_ids == [first.id, queued.id, second.id]
+    assert downloads.get(user, not_selected.id) is not None
+
+
+def test_download_selected_signs_out_when_the_session_expired(auth_state, history_state, user):
+    download = _complete_download(user)
+    history_state.load()
+    history_state.select(download.id, True)
+    _expire_sessions()
+    assert history_state.download_selected() is None
+    assert not auth_state.is_authenticated
+    assert history_state.selected_ids == []
+
+
+def test_download_selected_skips_the_downloads_of_another_user(history_state, user):
+    own = _complete_download(user)
+    auth.create_user("other", "secret")
+    other = _complete_download("other")
+    history_state.load()
+    # as a forged event could ask
+    history_state.selected_ids = [own.id, other.id, 42]
+    script = _arguments(history_state.download_selected()).replace('\\"', '"')
+    assert json.dumps([f"http://localhost:8000{api.get_file_route(own.id)}"]) in script
+    assert api.get_file_route(other.id) not in script
+    assert history_state.selected_ids == [own.id]
 
 
 def test_download_signs_out_when_the_session_expired(auth_state, download_state, user):
@@ -545,6 +686,7 @@ def test_history_entry_describes_a_download_of_an_analyzed_format(user):
         file_name="zoo",
         format="ID 137",
         id=download.id,
+        is_selected=False,
         kind="Video",
         progress=0,
         progress_label="",
@@ -564,7 +706,7 @@ def test_history_entry_describes_a_download_of_an_analyzed_format(user):
 def test_history_entry_describes_a_quick_download_of_the_audio(user):
     entry = state._history_entry(_quick_download(ytdlp.KIND_AUDIO, format="mp3", quality="128k"))
     assert (entry.kind, entry.codec, entry.format, entry.quality) == (
-        "Audio only",
+        "Audio",
         "",
         "MP3",
         "128 kbps",
@@ -616,7 +758,7 @@ def test_history_entry_shows_the_options_without_a_label_as_they_are(user, kind)
     assert entry.format == "format"
     assert entry.quality == "quality"
     assert entry.codec == ("" if kind == ytdlp.KIND_AUDIO else "codec")
-    assert entry.kind == {ytdlp.KIND_AUDIO: "Audio only", ytdlp.KIND_VIDEO: "Video"}.get(kind, kind)
+    assert entry.kind == {ytdlp.KIND_AUDIO: "Audio", ytdlp.KIND_VIDEO: "Video"}.get(kind, kind)
 
 
 def test_history_entry_shows_the_progress_of_a_running_download(user):
@@ -794,6 +936,30 @@ def test_logout_forgets_the_download_of_the_info_page(auth_state, info_state, us
     assert info_state.refresh(poll_id) is None
 
 
+def test_logout_forgets_the_selection(auth_state, history_state, user):
+    _create_downloads(user, 2)
+    history_state.load()
+    history_state.select_all(True)
+    auth_state.logout()
+    assert history_state.selected_ids == []
+    assert not history_state.has_selection
+    assert not history_state.is_all_selected
+
+
+def test_next_page_clears_the_selection(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    history_state.select_all(True)
+    history_state.next_page()
+    # only downloads that the user sees are selected
+    assert history_state.selected_ids == []
+    assert history_state.entries == _entries(created[state.HISTORY_PAGE_SIZE :])
+    history_state.select_all(True)
+    history_state.previous_page()
+    assert history_state.selected_ids == []
+    assert not any(entry.is_selected for entry in history_state.entries)
+
+
 @pytest.mark.parametrize(
     ("values", "message"),
     [
@@ -884,6 +1050,152 @@ def test_quick_download_starts_the_download_of_the_video(download_state, user):
     assert download_state.quick_video_codec == "h264"
     assert download_state.quick_video_format == "mp4"
     assert download_state.quick_video_quality == "720p"
+
+
+def test_refresh_keeps_the_selection_of_the_downloads_that_are_still_shown(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE)
+    history_state.load()
+    history_state.select(created[0].id, True)
+    history_state.select(created[-1].id, True)
+    # the oldest download moves to the next page, and another one is deleted elsewhere
+    (added,) = _create_downloads(user, 1)
+    downloads.delete(user, created[5].id)
+    history_state.refresh(history_state._poll_id)
+    assert history_state.selected_ids == [created[-1].id, created[0].id]
+    assert [entry.id for entry in history_state.entries if entry.is_selected] == [
+        created[0].id,
+        created[-1].id,
+    ]
+    assert history_state.entries[0].id == added.id
+    (added,) = _create_downloads(user, 1)
+    history_state.refresh(history_state._poll_id)
+    assert history_state.selected_ids == [created[0].id]
+    # nothing is left to select
+    _delete_all_downloads()
+    history_state.refresh(history_state._poll_id)
+    assert history_state.selected_ids == []
+    assert not history_state.has_selection
+    assert not history_state.is_all_selected
+
+
+def test_select_all_selects_or_clears_the_downloads_of_the_page(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    history_state.load()
+    assert not history_state.is_all_selected
+    history_state.select_all(True)
+    assert history_state.selected_ids == sorted(
+        download.id for download in created[: state.HISTORY_PAGE_SIZE]
+    )
+    assert all(entry.is_selected for entry in history_state.entries)
+    assert history_state.has_selection
+    assert history_state.is_all_selected
+    history_state.select_all(False)
+    assert history_state.selected_ids == []
+    assert not any(entry.is_selected for entry in history_state.entries)
+    assert not history_state.has_selection
+    assert not history_state.is_all_selected
+
+
+def test_select_all_without_downloads(history_state, user):
+    history_state.load()
+    history_state.select_all(True)
+    assert history_state.selected_ids == []
+    assert not history_state.has_selection
+    assert not history_state.is_all_selected
+
+
+def test_select_ignores_a_download_that_is_not_shown(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 1)
+    auth.create_user("other", "secret")
+    other = downloads.create("other", TEST_URL, ytdlp.KIND_VIDEO, "18")
+    history_state.load()
+    for download_id in (created[-1].id, other.id, 42):
+        history_state.select(download_id, True)
+        assert history_state.selected_ids == []
+    assert not history_state.has_selection
+
+
+def test_select_selects_a_download_or_clears_its_selection(history_state, user):
+    newer, older = _create_downloads(user, 2)
+    history_state.load()
+    history_state.select(newer.id, True)
+    # again, as a repeated event does
+    history_state.select(newer.id, True)
+    assert history_state.selected_ids == [newer.id]
+    assert [entry.is_selected for entry in history_state.entries] == [True, False]
+    assert history_state.has_selection
+    assert not history_state.is_all_selected
+    history_state.select(older.id, True)
+    assert history_state.selected_ids == [older.id, newer.id]
+    assert history_state.is_all_selected
+    history_state.select(newer.id, False)
+    history_state.select(newer.id, False)
+    assert history_state.selected_ids == [older.id]
+    assert [entry.is_selected for entry in history_state.entries] == [False, True]
+    history_state.select(older.id, False)
+    assert not history_state.has_selection
+
+
+def test_select_status_selects_the_downloads_of_the_page_only(history_state, user):
+    created = _create_downloads(user, state.HISTORY_PAGE_SIZE + 2)
+    with db.connect() as connection:
+        connection.execute("UPDATE downloads SET status = ?", (downloads.STATUS_FAILED,))
+    history_state.load()
+    history_state.select_status(downloads.STATUS_FAILED)
+    assert history_state.selected_ids == sorted(
+        download.id for download in created[: state.HISTORY_PAGE_SIZE]
+    )
+    assert history_state.is_all_selected
+    assert history_state.has_failed
+    assert not history_state.has_completed
+    history_state.next_page()
+    assert history_state.selected_ids == []
+    history_state.select_status(downloads.STATUS_FAILED)
+    assert history_state.selected_ids == sorted(
+        download.id for download in created[state.HISTORY_PAGE_SIZE :]
+    )
+
+
+def test_select_status_selects_the_downloads_with_the_status_and_only_them(history_state, user):
+    queued, failed_2, completed_2, failed_1, completed_1 = _create_downloads(user, 5)
+    with db.connect() as connection:
+        for status, selected in (
+            (downloads.STATUS_COMPLETED, (completed_1, completed_2)),
+            (downloads.STATUS_FAILED, (failed_1, failed_2)),
+        ):
+            connection.execute(
+                "UPDATE downloads SET status = ? WHERE id IN (?, ?)",
+                (status, *(download.id for download in selected)),
+            )
+    history_state.load()
+    assert history_state.has_completed
+    assert history_state.has_failed
+    history_state.select(queued.id, True)
+    history_state.select(completed_1.id, True)
+    history_state.select_status(downloads.STATUS_FAILED)
+    # the selection is replaced
+    assert history_state.selected_ids == [failed_1.id, failed_2.id]
+    assert [entry.id for entry in history_state.entries if entry.is_selected] == [
+        failed_2.id,
+        failed_1.id,
+    ]
+    assert not history_state.has_selected_files
+    history_state.select_status(downloads.STATUS_COMPLETED)
+    assert history_state.selected_ids == [completed_1.id, completed_2.id]
+    assert history_state.has_selected_files
+    assert not history_state.is_all_selected
+    # no download of the page has the status
+    history_state.select_status(downloads.STATUS_EXPIRED)
+    assert history_state.selected_ids == []
+    assert not history_state.has_selection
+
+
+def test_select_status_without_downloads(history_state, user):
+    history_state.load()
+    assert not history_state.has_completed
+    assert not history_state.has_failed
+    history_state.select_status(downloads.STATUS_COMPLETED)
+    assert history_state.selected_ids == []
 
 
 @pytest.mark.parametrize(

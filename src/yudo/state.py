@@ -9,7 +9,7 @@ import json
 import os
 import secrets
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import reflex as rx
 
@@ -35,8 +35,11 @@ HISTORY_ROUTE = "/history"
 HISTORY_TITLE_LENGTH = 80
 HOME_ROUTE = "/"
 INFO_ROUTE = "/downloads"
-KIND_LABELS = {"video": "Video", "audio": "Audio only"}
+KIND_LABELS = {"video": "Video", "audio": "Audio"}
 LOGIN_ERROR = "Invalid username or password."
+# the hidden frame that saves a file is removed after this long: the file is saved by then,
+# or at least its download started, and goes on without the frame
+SAVE_FRAME_SECONDS = 60
 TRUE_VALUES = frozenset({"1", "on", "true", "yes"})
 VIDEO_CODEC_LABELS = {"auto": "Auto", "h264": "H.264", "h265": "H.265", "vp9": "VP9", "av1": "AV1"}
 VIDEO_FORMAT_LABELS = {"auto": "Auto", "mp4": "MP4", "webm": "WebM", "mkv": "MKV"}
@@ -68,7 +71,8 @@ class HistoryEntry:
         format: The format of the file, for a quick download; otherwise
             the identifier of the format chosen after the analysis, like ``ID 137``.
         id: The identifier of the download.
-        kind: What was downloaded: ``Video`` or ``Audio only``.
+        is_selected: Whether the user selected the download, in the history.
+        kind: What was downloaded: ``Video`` or ``Audio``.
         progress: The part of the file that was downloaded, from 0 to 100; 0 if unknown.
         progress_label: The part of the file that was downloaded, like ``42%``, if known.
         quality: The quality, for a quick download.
@@ -92,6 +96,7 @@ class HistoryEntry:
     file_name: str
     format: str
     id: int
+    is_selected: bool
     kind: str
     progress: int
     progress_label: str
@@ -133,11 +138,12 @@ def _duration_label(seconds: int | None) -> str:
     return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
 
 
-def _history_entry(download: downloads.Download) -> HistoryEntry:
+def _history_entry(download: downloads.Download, *, is_selected: bool = False) -> HistoryEntry:
     """Describe a download, to show it.
 
     Args:
         download: The download.
+        is_selected: Whether the user selected the download, in the history.
 
     Returns:
         The download, with the labels of its options and of its numbers.
@@ -168,6 +174,7 @@ def _history_entry(download: downloads.Download) -> HistoryEntry:
         file_name=download.file_name,
         format=format_label,
         id=download.id,
+        is_selected=is_selected,
         kind=KIND_LABELS.get(download.kind, download.kind),
         progress=download.progress_percent or 0,
         progress_label="" if download.progress_percent is None else f"{download.progress_percent}%",
@@ -560,6 +567,8 @@ class HistoryState(AuthState):
             the deletion of.
         entries: The downloads of the current page, the most recent first.
         offset: The number of downloads before the current page.
+        selected_ids: The identifiers of the downloads that the user selected,
+            in ascending order: all of them are downloads of the current page.
         total: The number of downloads of the user.
     """
 
@@ -567,16 +576,32 @@ class HistoryState(AuthState):
     delete_title: str = ""
     entries: list[HistoryEntry] = []
     offset: int = 0
+    selected_ids: list[int] = []
     total: int = 0
     # identifies the last time the history was opened: the refreshes
     # scheduled by the previous ones carry another value, and stop
     _poll_id: str = ""
+
+    def _file_url(self, download_id: int) -> str:
+        """Get the URL that the browser asks for the file of a download.
+
+        Args:
+            download_id: The identifier of the download.
+
+        Returns:
+            The URL of the file in the REST API.
+        """
+        # the backend as the browser reaches it: in development, the pages are elsewhere
+        backend_url = self.router.session.backend_url.rstrip("/")
+        return backend_url + api.get_file_route(download_id)
 
     def _reload(self) -> bool:
         """Read the current page of the downloads of the user from the DB.
 
         If the page has no downloads anymore, because they were deleted,
         the last page that has some is read instead.
+        The downloads that are not in the page anymore are not selected anymore,
+        so that only downloads that the user sees can be selected.
 
         Returns:
             Whether the client is still authenticated.
@@ -587,12 +612,12 @@ class HistoryState(AuthState):
         self.total = downloads.count_for_user(username)
         if self.offset >= self.total:
             self.offset = max(0, (self.total - 1) // HISTORY_PAGE_SIZE * HISTORY_PAGE_SIZE)
+        shown = downloads.list_for_user(username, limit=HISTORY_PAGE_SIZE, offset=self.offset)
+        selected = set(self.selected_ids) & {download.id for download in shown}
         self.entries = [
-            _history_entry(download)
-            for download in downloads.list_for_user(
-                username, limit=HISTORY_PAGE_SIZE, offset=self.offset
-            )
+            _history_entry(download, is_selected=download.id in selected) for download in shown
         ]
+        self.selected_ids = sorted(selected)
         return True
 
     def _schedule_refresh(self) -> rx.event.EventSpec:
@@ -602,6 +627,18 @@ class HistoryState(AuthState):
             The event that makes the browser wait, then call ``refresh``.
         """
         return _refresh_later(self._poll_id, HistoryState.refresh)
+
+    def _select(self, download_ids: set[int]) -> None:
+        """Select some downloads of the current page, and only them.
+
+        Args:
+            download_ids: The identifiers of the downloads: the ones that are not
+                in the current page are ignored.
+        """
+        self.entries = [
+            replace(entry, is_selected=entry.id in download_ids) for entry in self.entries
+        ]
+        self.selected_ids = sorted(entry.id for entry in self.entries if entry.is_selected)
 
     @rx.event
     def ask_delete(self, download_id: int) -> None:
@@ -645,6 +682,20 @@ class HistoryState(AuthState):
         self._reload()
 
     @rx.event
+    def delete_selected(self) -> None:
+        """Delete the downloads that the user selected, and their files, without asking.
+
+        The downloads that are running stop.
+        """
+        username = self._get_username()
+        if not username:
+            return
+        for download_id in self.selected_ids:
+            downloads.delete(username, download_id)
+        self.selected_ids = []
+        self._reload()
+
+    @rx.event
     def download_file(self, download_id: int) -> rx.event.EventSpec | None:
         """Make the browser save the file of a download, if the download still has it.
 
@@ -662,9 +713,52 @@ class HistoryState(AuthState):
         if download is None or download.status != downloads.STATUS_COMPLETED:
             self._reload()
             return None
-        # the backend as the browser reaches it: in development, the pages are elsewhere
-        backend_url = self.router.session.backend_url.rstrip("/")
-        return rx.download(url=rx.Var.create(backend_url + api.get_file_route(download.id)))
+        return rx.download(url=rx.Var.create(self._file_url(download.id)))
+
+    @rx.event
+    def download_selected(self) -> rx.event.EventSpec | None:
+        """Make the browser save the files of the downloads that the user selected.
+
+        The selected downloads that have no file, because they did not complete
+        or their file was deleted, are skipped. The selection is kept.
+
+        Returns:
+            The event that makes the browser ask the REST API for the files, or None
+            if the client was signed out, or no selected download has a file.
+        """
+        username = self._get_username()
+        if not username:
+            return None
+        selected = (downloads.get(username, download_id) for download_id in self.selected_ids)
+        urls = [
+            self._file_url(download.id)
+            for download in selected
+            if download is not None and download.status == downloads.STATUS_COMPLETED
+        ]
+        # show what happened meanwhile to the downloads that were skipped
+        self._reload()
+        if not urls:
+            return None
+        # a file is saved by opening its URL, and opening the next one in the same page
+        # would stop it: every file gets a hidden frame of its own, removed afterwards
+        return rx.call_script(
+            f"for (const url of {json.dumps(urls)}) {{"
+            " const frame = document.createElement('iframe');"
+            " frame.style.display = 'none';"
+            " frame.src = url;"
+            " document.body.appendChild(frame);"
+            f" setTimeout(() => frame.remove(), {SAVE_FRAME_SECONDS * 1000});"
+            " }"
+        )
+
+    @rx.var
+    def has_completed(self) -> bool:
+        """Whether the current page has some completed downloads.
+
+        Returns:
+            Whether there are completed downloads to select.
+        """
+        return any(entry.status == downloads.STATUS_COMPLETED for entry in self.entries)
 
     @rx.var
     def has_entries(self) -> bool:
@@ -674,6 +768,15 @@ class HistoryState(AuthState):
             Whether there are downloads to show.
         """
         return len(self.entries) > 0
+
+    @rx.var
+    def has_failed(self) -> bool:
+        """Whether the current page has some failed downloads.
+
+        Returns:
+            Whether there are failed downloads to select.
+        """
+        return any(entry.status == downloads.STATUS_FAILED for entry in self.entries)
 
     @rx.var
     def has_next_page(self) -> bool:
@@ -692,6 +795,36 @@ class HistoryState(AuthState):
             Whether there is a previous page.
         """
         return self.offset > 0
+
+    @rx.var
+    def has_selected_files(self) -> bool:
+        """Whether some of the downloads that the user selected have a file to save.
+
+        Returns:
+            Whether a selected download is completed.
+        """
+        return any(
+            entry.is_selected and entry.status == downloads.STATUS_COMPLETED
+            for entry in self.entries
+        )
+
+    @rx.var
+    def has_selection(self) -> bool:
+        """Whether the user selected some downloads.
+
+        Returns:
+            Whether there are selected downloads.
+        """
+        return len(self.selected_ids) > 0
+
+    @rx.var
+    def is_all_selected(self) -> bool:
+        """Whether the user selected all the downloads of the current page.
+
+        Returns:
+            Whether the page has some downloads, and all of them are selected.
+        """
+        return len(self.entries) > 0 and all(entry.is_selected for entry in self.entries)
 
     @rx.var
     def is_deleting(self) -> bool:
@@ -750,6 +883,35 @@ class HistoryState(AuthState):
         if poll_id != self._poll_id or self.router.url.path.rstrip("/") != HISTORY_ROUTE:
             return None
         return self._schedule_refresh() if self._reload() else None
+
+    @rx.event
+    def select(self, download_id: int, checked: bool) -> None:
+        """Select a download of the current page, or clear its selection.
+
+        Args:
+            download_id: The identifier of the download.
+            checked: Whether the download is selected.
+        """
+        selected = set(self.selected_ids) - {download_id}
+        self._select(selected | {download_id} if checked else selected)
+
+    @rx.event
+    def select_all(self, checked: bool) -> None:
+        """Select all the downloads of the current page, or clear the selection.
+
+        Args:
+            checked: Whether the downloads are selected.
+        """
+        self._select({entry.id for entry in self.entries} if checked else set())
+
+    @rx.event
+    def select_status(self, status: str) -> None:
+        """Select the downloads of the current page that have a status, and only them.
+
+        Args:
+            status: The status, e.g. ``completed`` or ``failed``.
+        """
+        self._select({entry.id for entry in self.entries if entry.status == status})
 
 
 class InfoState(AuthState):

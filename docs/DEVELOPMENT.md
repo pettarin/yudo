@@ -51,12 +51,14 @@ Then open `http://localhost:3000`: the login dialog is the default view.
 After signing in, enter the URL of a video, and optionally the name of the output file
 and whether to retain it. "Download" (or the Enter key) starts a quick download in background,
 with the "Type", "Codec", "Format", and "Quality" options below the URL.
-"Analyze" lists instead the available formats, in a "Video" panel and an "Audio only" panel:
+"Analyze" lists instead the available formats, in a "Video" panel and an "Audio" panel:
 choose one format, and "Download selected format" starts its download in background.
 Either way, the confirmation of the download replaces the formats, and the URL is cleared.
 "History", in the header, lists the downloads in a table, with their status and their progress:
 the title of a completed download saves its file, and the icons of each row save the file,
 open the original URL, show the details of the download, and delete it.
+The checkboxes select several downloads, as "Select Failed" and "Select Completed" do
+by status: "Download Selected" saves their files, and "Delete Selected" deletes them at once.
 
 > [!NOTE]
 > The first run downloads the frontend tools and packages into the `.web/` directory:
@@ -158,12 +160,22 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   the most recent first (by identifier), 20 per page, whatever their status:
   the running ones show a progress bar, the speed, and the time left.
   The first column is the identifier of the download; the title of the video is cut
-  after 80 characters. The times are shown in the time zone of the browser.
+  after 80 characters; the codec, the format, and the quality share a column, which shows
+  the ones that the download has. The times are shown in the time zone of the browser.
 - The title of a completed download, and the first icon of its row, save its file,
   until the file is deleted: the backend checks the session and the download,
   then the browser asks the REST API for the file, authenticated by the session cookie.
 - The other icons of a row open the original URL in another tab of the browser,
   open the page of the download, and delete the download, after a confirmation.
+- The checkbox of a row selects its download, and the checkbox in the header of the table
+  selects or clears all the downloads of the page. Above the table, "Select Failed"
+  and "Select Completed" select the downloads of the page that have that status,
+  and only them: what was selected before is cleared. "Download Selected"
+  saves the files of the selected downloads that are completed, each one through a hidden
+  frame of its own (the browser can ask the user to allow the site to save several files),
+  and keeps the selection;
+  "Delete Selected" deletes the selected downloads at once, without a confirmation.
+  Only downloads of the page shown can be selected: changing page clears the selection.
 - The page of a download (`/downloads/N`) shows its details: the original URL, the type,
   the codec, the format, the quality, the name and the size of the file, when the download
   was queued, started, and completed, and until when the file is kept.

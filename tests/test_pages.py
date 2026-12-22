@@ -79,12 +79,12 @@ def test_download_form_shows_the_two_panels_in_one_group_of_formats():
     # one group: a format of a panel cannot be chosen together with one of the other panel
     assert rendered.count("RadioGroup.Root") == 1
     assert rendered.count("RadioGroup.Item") == 2
-    assert rendered.index('"Video"') < rendered.index('"Audio only"')
+    assert rendered.index('"Video"') < rendered.index('"Audio"')
     assert rendered.index("download_state.video_formats") < rendered.index(
         "download_state.audio_formats"
     )
     assert "No video format is available." in rendered
-    assert "No audio-only format is available." in rendered
+    assert "No audio format is available." in rendered
 
 
 def test_formats_panel_lists_the_formats_or_tells_that_there_are_none():
@@ -155,6 +155,37 @@ def test_history_page_shows_the_dialog_or_the_history():
     assert "history_state.entries" in rendered
 
 
+def test_history_row_shows_the_checkbox_that_selects_the_download():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    assert rendered.count("RadixThemesCheckbox") == 1
+    assert '"aria-label":"Select the download"' in rendered
+    assert "checked:" in rendered
+    assert '?.["is_selected"]' in rendered
+    handler = rendered.index("history_state.select")
+    assert '["download_id"] : ' in rendered[handler : handler + 300]
+    assert '["checked"] : _ev_0' in rendered[handler : handler + 300]
+    # before the identifier and the title of the video
+    assert rendered.index("RadixThemesCheckbox") < rendered.index("RadixThemesTable.RowHeaderCell")
+
+
+def test_history_row_shows_the_codec_the_format_and_the_quality_in_one_cell():
+    rendered = str(pages.history_row(HistoryState.entries[0]))
+    (cell,) = re.findall(
+        r'jsx\(RadixThemesTable\.Cell,\{\},[^j]*\["codec"\].*?\["quality"\]\) : ""\)\)', rendered
+    )
+    codec, format_, quality = (
+        cell.index(f'?.["{field}"]') for field in ("codec", "format", "quality")
+    )
+    assert codec < format_ < quality
+    # the codec and the quality are shown, with their separators, only if the download has them
+    assert cell.count('=== ""') == 2
+    assert '?.["codec"]+" / ") : ""' in cell
+    assert '(" / "+' in cell
+    assert cell.count('?.["format"]') == 1
+    # what is missing leaves no dash
+    assert json.dumps(pages.MISSING) not in cell
+
+
 def test_history_row_shows_the_download():
     rendered = str(pages.history_row(HistoryState.entries[0]))
     for field in (
@@ -207,6 +238,37 @@ def test_history_row_shows_the_title_that_downloads_the_file_once_completed():
     assert link < rendered.index(BLANK_TARGET)
 
 
+def test_history_shows_the_button_that_deletes_the_selected_downloads():
+    rendered = str(pages.history())
+    assert '"Delete Selected"' in rendered
+    button = rendered.index("history_state.delete_selected")
+    # at the top: above the table
+    assert (
+        rendered.index(f'"{pages.HISTORY_TITLE}"')
+        < button
+        < rendered.index("RadixThemesTable.Root")
+    )
+    assert "disabled:!(" in rendered[button - 400 : button]
+    assert "history_state.has_selection" in rendered[button - 400 : button]
+    # it does not ask to confirm
+    assert rendered.count("history_state.delete_selected") == 1
+    assert "confirm" not in rendered[button : button + 200]
+
+
+def test_history_shows_the_button_that_downloads_the_selected_files():
+    rendered = str(pages.history())
+    assert '"Download Selected"' in rendered
+    assert rendered.count("history_state.download_selected") == 1
+    button = rendered.index("history_state.download_selected")
+    assert "disabled:!(" in rendered[button - 400 : button]
+    assert "history_state.has_selected_files" in rendered[button - 400 : button]
+    # at the top, to the left of the button that deletes
+    title = rendered.index(f'"{pages.HISTORY_TITLE}"')
+    assert title < button < rendered.index("history_state.delete_selected")
+    assert title < rendered.index('"Download Selected"') < rendered.index('"Delete Selected"')
+    assert rendered.index('"Delete Selected"') < rendered.index("RadixThemesTable.Root")
+
+
 def test_history_shows_the_buttons_that_change_the_page():
     rendered = str(pages.history())
     assert "history_state.has_previous_page" in rendered
@@ -216,6 +278,45 @@ def test_history_shows_the_buttons_that_change_the_page():
     assert "history_state.next_page" in rendered
     assert "Newer" in rendered
     assert "Older" in rendered
+
+
+def test_history_shows_the_buttons_that_select_the_downloads_by_status():
+    rendered = str(pages.history())
+    labels = ('"Select Failed"', '"Select Completed"', '"Download Selected"', '"Delete Selected"')
+    positions = [rendered.index(label) for label in labels]
+    # at the top, from the left to the right
+    assert positions == sorted(positions)
+    assert rendered.index(f'"{pages.HISTORY_TITLE}"') < positions[0]
+    assert positions[-1] < rendered.index("RadixThemesTable.Root")
+    assert rendered.count("history_state.select_status") == 2
+    failed = rendered.index('"Select Failed"')
+    completed = rendered.index('"Select Completed"')
+    download = rendered.index('"Download Selected"')
+    for start, end, status, flag in (
+        (rendered.rindex("jsx(RadixThemesButton", 0, failed), failed, "failed", "has_failed"),
+        (
+            rendered.rindex("jsx(RadixThemesButton", 0, completed),
+            completed,
+            "completed",
+            "has_completed",
+        ),
+    ):
+        button = rendered[start:end]
+        assert "history_state.select_status" in button
+        assert f'["status"] : "{status}"' in button
+        # nothing to select
+        assert "disabled:!(" in button
+        assert f"history_state.{flag}" in button
+    assert completed < download
+
+
+def test_history_shows_the_checkbox_that_selects_all_the_downloads_of_the_page():
+    rendered = str(pages.history())
+    assert '"aria-label":"Select all the downloads of the page"' in rendered
+    assert "history_state.is_all_selected" in rendered
+    assert rendered.count("history_state.select_all") == 1
+    handler = rendered.index("history_state.select_all")
+    assert '["checked"] : _ev_0' in rendered[handler : handler + 200]
 
 
 def test_history_shows_the_table_of_the_downloads_and_the_dialog():
@@ -228,15 +329,22 @@ def test_history_shows_the_table_of_the_downloads_and_the_dialog():
         "Speed",
         "ETA",
         "Type",
-        "Quality",
-        "Codec / Format",
+        "Codec / Format / Quality",
         "File Size",
         "Actions",
     )
     positions = [rendered.index(f'"{header}"') for header in headers]
     assert positions == sorted(positions)
-    assert rendered.count("RadixThemesTable.ColumnHeaderCell") == len(headers)
+    # the first column selects the downloads
+    assert rendered.count("RadixThemesTable.ColumnHeaderCell") == len(headers) + 1
+    assert rendered.index("RadixThemesTable.ColumnHeaderCell") < rendered.index(
+        "history_state.select_all"
+    )
+    assert rendered.index("history_state.select_all") < rendered.index('"ID"')
     assert '"Requested"' not in rendered
+    # the quality is in the column of the codec and of the format
+    assert '"Quality"' not in rendered
+    assert '"Codec / Format"' not in rendered
     assert "RadixThemesAlertDialog.Root" in rendered
     assert "history_state.is_deleting" in rendered
 

@@ -348,9 +348,9 @@ def download_form() -> rx.Component:
                             "No video format is available.",
                         ),
                         formats_panel(
-                            "Audio only",
+                            "Audio",
                             DownloadState.audio_formats,
-                            "No audio-only format is available.",
+                            "No audio format is available.",
                         ),
                         columns=rx.breakpoints(initial="1", sm="2"),
                         spacing="4",
@@ -440,12 +440,56 @@ def history() -> rx.Component:
     return rx.center(
         rx.vstack(
             header("New download", state.HOME_ROUTE),
-            rx.heading(HISTORY_TITLE, as_="h2", size="5"),
+            rx.flex(
+                rx.heading(HISTORY_TITLE, as_="h2", size="5"),
+                rx.spacer(),
+                rx.button(
+                    _icon("circle-x"),
+                    "Select Failed",
+                    disabled=~HistoryState.has_failed,
+                    on_click=HistoryState.select_status(downloads.STATUS_FAILED),
+                    variant="outline",
+                ),
+                rx.button(
+                    _icon("circle-check"),
+                    "Select Completed",
+                    disabled=~HistoryState.has_completed,
+                    on_click=HistoryState.select_status(downloads.STATUS_COMPLETED),
+                    variant="outline",
+                ),
+                rx.button(
+                    _icon("download"),
+                    "Download Selected",
+                    disabled=~HistoryState.has_selected_files,
+                    on_click=HistoryState.download_selected,
+                    variant="soft",
+                ),
+                rx.button(
+                    _icon("trash-2"),
+                    "Delete Selected",
+                    color_scheme="red",
+                    disabled=~HistoryState.has_selection,
+                    on_click=HistoryState.delete_selected,
+                    variant="soft",
+                ),
+                align="center",
+                spacing="3",
+                width="100%",
+                # on a narrow window, the buttons go below the title
+                wrap="wrap",
+            ),
             rx.cond(
                 HistoryState.has_entries,
                 rx.table.root(
                     rx.table.header(
                         rx.table.row(
+                            rx.table.column_header_cell(
+                                rx.checkbox(
+                                    aria_label="Select all the downloads of the page",
+                                    checked=HistoryState.is_all_selected,
+                                    on_change=HistoryState.select_all,
+                                ),
+                            ),
                             *[
                                 rx.table.column_header_cell(title, white_space="nowrap")
                                 for title in (
@@ -455,8 +499,7 @@ def history() -> rx.Component:
                                     "Speed",
                                     "ETA",
                                     "Type",
-                                    "Quality",
-                                    "Codec / Format",
+                                    "Codec / Format / Quality",
                                     "File Size",
                                     "Actions",
                                 )
@@ -555,6 +598,13 @@ def history_row(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
         The row: the title of the video downloads the file, once the download completed.
     """
     return rx.table.row(
+        rx.table.cell(
+            rx.checkbox(
+                aria_label="Select the download",
+                checked=download.is_selected,
+                on_change=lambda checked: HistoryState.select(download.id, checked),
+            ),
+        ),
         rx.table.cell(download.id),
         rx.table.row_header_cell(
             rx.cond(
@@ -598,13 +648,12 @@ def history_row(download: rx.vars.ObjectVar[HistoryEntry]) -> rx.Component:
         rx.table.cell(download.speed),
         rx.table.cell(download.eta),
         rx.table.cell(download.kind),
-        rx.table.cell(_value(download.quality)),
         rx.table.cell(
-            rx.cond(
-                download.codec != "",
-                f"{download.codec} / {download.format}",
-                download.format,
-            ),
+            # only what the download has: an audio has no codec to prefer,
+            # and a format chosen after an analysis has neither a codec nor a quality
+            rx.cond(download.codec != "", f"{download.codec} / ", ""),
+            download.format,
+            rx.cond(download.quality != "", f" / {download.quality}", ""),
         ),
         rx.table.cell(_value(download.size)),
         rx.table.cell(history_actions(download)),
