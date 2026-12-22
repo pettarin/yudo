@@ -334,11 +334,6 @@ def download_form() -> rx.Component:
         rx.form(
             rx.vstack(
                 rx.heading(DownloadState.analyzed_title, as_="h2", size="4"),
-                rx.text(
-                    "Choose one format: each panel lists the best quality first",
-                    color_scheme="gray",
-                    size="2",
-                ),
                 # one group for both the panels, so that only one format can be chosen
                 rx.radio_group.root(
                     rx.grid(
@@ -372,6 +367,26 @@ def download_form() -> rx.Component:
     )
 
 
+def format_option(fmt: rx.vars.ObjectVar[ytdlp.Format]) -> rx.Component:
+    """Create the option of a format, in a panel of the download form.
+
+    Args:
+        fmt: The format.
+
+    Returns:
+        The radio button of the format, described in two rows: its identifier
+        and what tells its quality, then the details of its file.
+    """
+    return rx.radio_group.item(
+        rx.text(
+            rx.text("[", fmt.id, "] ", fmt.summary, as_="span", display="block"),
+            rx.text(fmt.details, as_="span", color_scheme="gray", display="block", size="1"),
+            as_="span",
+        ),
+        value=fmt.id,
+    )
+
+
 def formats_panel(title: str, formats: list[ytdlp.Format], empty_message: str) -> rx.Component:
     """Create a panel of the download form, listing the formats of a kind.
 
@@ -390,9 +405,7 @@ def formats_panel(title: str, formats: list[ytdlp.Format], empty_message: str) -
                 formats,
                 rx.scroll_area(
                     rx.vstack(
-                        rx.foreach(
-                            formats, lambda fmt: rx.radio_group.item(fmt.label, value=fmt.id)
-                        ),
+                        rx.foreach(formats, format_option),
                         # the scrollbar is drawn over the right edge of the list
                         padding_right=FORMATS_SCROLLBAR_GUTTER,
                         spacing="2",
@@ -677,7 +690,7 @@ def home() -> rx.Component:
 
     Returns:
         The view: the download form is shown after an analysis, until a download starts;
-        then the confirmation of the download takes its place.
+        then the confirmation of the download takes its place, until the user leaves the view.
     """
     return rx.center(
         rx.vstack(
@@ -686,6 +699,7 @@ def home() -> rx.Component:
             rx.cond(DownloadState.has_formats, download_form()),
             _callout(DownloadState.confirmation, "green", "circle_check", "status"),
             max_width=PAGE_WIDTH,
+            on_mount=DownloadState.forget_confirmation,
             padding="4",
             spacing="5",
             width="100%",

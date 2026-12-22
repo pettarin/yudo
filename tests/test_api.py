@@ -766,6 +766,7 @@ def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):
     assert body["audio_formats"][0] == {
         "audio_codec": "mp4a",
         "bitrate_kbps": 130,
+        "details": "m4a · mp4a · 3.1 MB · medium",
         "ext": "m4a",
         "fps": None,
         "has_audio": True,
@@ -775,6 +776,7 @@ def test_list_formats_lists_the_formats(client, headers, fake_ytdlp):
         "resolution": "",
         "sample_rate_hz": 44100,
         "size_bytes": 3092880,
+        "summary": "130 kbps · 44.1 kHz",
         "video_codec": "",
     }
     assert fake_ytdlp.calls == [(TEST_URL, False)]

@@ -18,6 +18,7 @@ ANALYSIS = ytdlp.Analysis(
         ytdlp.Format(
             audio_codec="mp4a",
             bitrate_kbps=None,
+            details=f"details of {format_id}",
             ext="m4a",
             fps=None,
             has_audio=True,
@@ -27,6 +28,7 @@ ANALYSIS = ytdlp.Analysis(
             resolution="",
             sample_rate_hz=None,
             size_bytes=None,
+            summary=f"summary of {format_id}",
             video_codec="",
         )
         for format_id in ("140", "139")
@@ -38,6 +40,7 @@ ANALYSIS = ytdlp.Analysis(
         ytdlp.Format(
             audio_codec="",
             bitrate_kbps=None,
+            details=f"details of {format_id}",
             ext="mp4",
             fps=None,
             has_audio=False,
@@ -47,6 +50,7 @@ ANALYSIS = ytdlp.Analysis(
             resolution="",
             sample_rate_hz=None,
             size_bytes=None,
+            summary=f"summary of {format_id}",
             video_codec="avc1",
         )
         for format_id in ("137", "18")
@@ -663,6 +667,18 @@ def test_download_tells_the_kind_from_the_format(download_state, user, format_id
 )
 def test_duration_label(seconds, expected):
     assert state._duration_label(seconds) == expected
+
+
+def test_forget_confirmation_forgets_the_confirmation_only(download_state):
+    download_state.confirmation = "started"
+    download_state.download_error = "download error"
+    download_state.request_error = "request error"
+    download_state.url = TEST_URL
+    download_state.forget_confirmation()
+    assert download_state.confirmation == ""
+    assert download_state.download_error == "download error"
+    assert download_state.request_error == "request error"
+    assert download_state.url == TEST_URL
 
 
 @pytest.mark.parametrize("kind", [ytdlp.KIND_AUDIO, ytdlp.KIND_VIDEO])

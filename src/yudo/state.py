@@ -441,6 +441,15 @@ class DownloadState(AuthState):
         downloads.start(download.id)
         self._confirm(download)
 
+    @rx.event
+    def forget_confirmation(self) -> None:
+        """Forget the confirmation of the last download, when the user comes back to the view.
+
+        The confirmation answers the request that the user just made:
+        it is not shown again after the user looked at another page.
+        """
+        self.confirmation = ""
+
     @rx.var
     def has_formats(self) -> bool:
         """Whether the last analysis listed some formats.

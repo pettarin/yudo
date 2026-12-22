@@ -24,6 +24,7 @@ def test_analyze_describes_the_audio_formats(fake_ytdlp):
     assert formats["140"] == ytdlp.Format(
         audio_codec="mp4a",
         bitrate_kbps=130,
+        details="m4a · mp4a · 3.1 MB · medium",
         ext="m4a",
         fps=None,
         has_audio=True,
@@ -33,11 +34,18 @@ def test_analyze_describes_the_audio_formats(fake_ytdlp):
         resolution="",
         sample_rate_hz=44100,
         size_bytes=3092880,
+        summary="130 kbps · 44.1 kHz",
         video_codec="",
     )
     assert formats["139"].label == "49 kbps · 22.05 kHz · m4a · mp4a · 117 kB · low"
+    assert formats["139"].summary == "49 kbps · 22.05 kHz"
+    assert formats["139"].details == "m4a · mp4a · 117 kB · low"
     assert formats["249"].label == "49 kbps · 48 kHz · webm · opus · 1 kB"
+    assert formats["249"].details == "webm · opus · 1 kB"
     assert formats["233"].label == "mp4 · Default, low"
+    # neither the bitrate nor the sample rate is known
+    assert formats["233"].summary == ""
+    assert formats["233"].details == "mp4 · Default, low"
     assert formats["233"].bitrate_kbps is None
 
 
@@ -53,6 +61,7 @@ def test_analyze_describes_the_video_formats(fake_ytdlp):
     assert formats["137"] == ytdlp.Format(
         audio_codec="",
         bitrate_kbps=4400,
+        details="mp4 · avc1 · 4400 kbps · 120.0 MB",
         ext="mp4",
         fps=30,
         has_audio=False,
@@ -63,6 +72,7 @@ def test_analyze_describes_the_video_formats(fake_ytdlp):
         resolution="1920x1080",
         sample_rate_hz=None,
         size_bytes=120000000,
+        summary="1920x1080 · 30 fps",
         video_codec="avc1",
     )
     assert formats["18"].has_audio
@@ -71,9 +81,20 @@ def test_analyze_describes_the_video_formats(fake_ytdlp):
     assert formats["160"].label == (
         "192x144 · 15 fps · mp4 · avc1 · 83 kbps · 195 kB · 144p · video only, best audio added"
     )
+    # the two rows do not tell that a video has no audio: the best audio is added anyway
+    assert (formats["160"].summary, formats["160"].details) == (
+        "192x144 · 15 fps",
+        "mp4 · avc1 · 83 kbps · 195 kB · 144p",
+    )
+    assert (formats["18"].summary, formats["18"].details) == (
+        "320x240 · 15 fps",
+        "mp4 · avc1 · 267 kbps · 635 kB",
+    )
     assert formats["hls-720"].label == "720p · mp4"
     assert formats["hls-720"].resolution == "720p"
+    assert (formats["hls-720"].summary, formats["hls-720"].details) == ("720p", "mp4")
     assert formats["http-0"].label == "unknown resolution · flv"
+    assert (formats["http-0"].summary, formats["http-0"].details) == ("unknown resolution", "flv")
     assert formats["http-0"].has_audio
 
 

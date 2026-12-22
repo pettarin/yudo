@@ -74,6 +74,14 @@ def test_download_form_asks_for_the_format_only():
     assert "DownloadState.download" in _submit_handler(pages.download_form())
 
 
+def test_download_form_has_no_hint_above_the_panels():
+    rendered = str(pages.download_form())
+    assert "Choose one format" not in rendered
+    assert "best quality first" not in rendered
+    # the title of the video is followed by the panels
+    assert rendered.index("download_state.analyzed_title") < rendered.index("RadioGroup.Root")
+
+
 def test_download_form_shows_the_two_panels_in_one_group_of_formats():
     rendered = str(pages.download_form())
     # one group: a format of a panel cannot be chosen together with one of the other panel
@@ -87,6 +95,22 @@ def test_download_form_shows_the_two_panels_in_one_group_of_formats():
     assert "No audio format is available." in rendered
 
 
+def test_format_option_describes_the_format_in_two_rows():
+    rendered = str(pages.format_option(DownloadState.video_formats[0]))
+    assert rendered.count("RadioGroup.Item") == 1
+    assert "value:" in rendered
+    # the first row: the identifier, in brackets, and what tells the quality
+    opening, identifier, closing = (
+        rendered.index(part) for part in ('"["', '?.["id"],"] "', '"] "')
+    )
+    summary = rendered.index('?.["summary"]')
+    details = rendered.index('?.["details"]')
+    assert opening < identifier <= closing < summary < details
+    # the second row is another block, with the details of the file
+    assert rendered.count('["display"] : "block"') == 2
+    assert '?.["label"]' not in rendered
+
+
 def test_formats_panel_lists_the_formats_or_tells_that_there_are_none():
     rendered = str(pages.formats_panel("Title", DownloadState.audio_formats, "Nothing here."))
     assert '"Title"' in rendered
@@ -94,7 +118,8 @@ def test_formats_panel_lists_the_formats_or_tells_that_there_are_none():
     assert "download_state.audio_formats" in rendered
     assert "RadioGroup.Item" in rendered
     assert '?.["id"]' in rendered
-    assert '?.["label"]' in rendered
+    assert '?.["summary"]' in rendered
+    assert '?.["details"]' in rendered
     assert "ScrollArea" in rendered
     assert '"Nothing here."' in rendered
 
@@ -383,6 +408,11 @@ def test_history_shows_the_user_and_the_buttons_of_the_header():
     assert "New download" in rendered
     assert f'["path"] : "{state.HOME_ROUTE}"' in rendered
     assert "Sign out" in rendered
+
+
+def test_home_forgets_the_confirmation_of_a_download_when_it_is_shown_again():
+    (stack,) = pages.home().children
+    assert "DownloadState.forget_confirmation" in str(stack.event_triggers["on_mount"])
 
 
 def test_home_shows_the_button_that_opens_the_history():

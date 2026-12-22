@@ -53,7 +53,8 @@ and whether to retain it. "Download" (or the Enter key) starts a quick download 
 with the "Type", "Codec", "Format", and "Quality" options below the URL.
 "Analyze" lists instead the available formats, in a "Video" panel and an "Audio" panel:
 choose one format, and "Download selected format" starts its download in background.
-Either way, the confirmation of the download replaces the formats, and the URL is cleared.
+Either way, the confirmation of the download replaces the formats, and the URL is cleared:
+the confirmation is not shown anymore after going to another page and back.
 "History", in the header, lists the downloads in a table, with their status and their progress:
 the title of a completed download saves its file, and the icons of each row save the file,
 open the original URL, show the details of the download, and delete it.
@@ -131,6 +132,9 @@ see the [Reflex documentation](https://reflex.dev/docs/advanced-onboarding/confi
   of one kind only, and the analysis fails if it has none.
   The video formats are sorted by resolution, frame rate, and bitrate;
   the audio-only formats by bitrate and sample rate; always from the best to the worst.
+  Each format is described in two rows: its identifier, in brackets, with the resolution
+  and the frame rate of a video, or the bitrate and the sample rate of an audio;
+  then the extension, the codec, the bitrate of a video, the size, and the note of the site.
 - A video format without audio track is downloaded together with the best audio track,
   and `ffmpeg` merges them: if the two do not fit in the container of the video,
   the result is a Matroska file (`.mkv`).
@@ -266,7 +270,8 @@ $ curl -X DELETE http://localhost:8000/api/v1/auth \
   and answer `401` without a valid token. Only `GET /api/v1/downloads/{id}/file` accepts,
   without that header, the session cookie of the Web application
   (see [Authentication](#authentication)).
-- A format has the `id` to ask for its download, a `label` describing it, and the single values:
+- A format has the `id` to ask for its download, a `label` describing it (also split
+  in the two rows that the Web application shows: `summary` and `details`), and the single values:
   `ext`, `resolution`, `fps`, `video_codec`, `audio_codec`, `bitrate_kbps`, `sample_rate_hz`,
   `size_bytes`, `has_audio`, and `note`. The unknown values are `null` or empty.
 - A download has `id`, `url`, `kind`, `format_id`, `codec`, `format`, `quality`, `title`,

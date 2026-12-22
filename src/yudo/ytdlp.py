@@ -99,20 +99,25 @@ class Format:
     Attributes:
         audio_codec: The audio codec, or an empty string if there is no audio or it is unknown.
         bitrate_kbps: The bitrate, in kbit/s, if known.
+        details: The second row of the description of the format, for the user: the extension,
+            the codec, the bitrate of a video, the size, and the note of the site.
         ext: The extension of the file.
         fps: The frames per second of the video, if known.
         has_audio: Whether the format has an audio stream.
         id: The identifier of the format, to ask for its download.
-        label: The description of the format, to show it to the user.
+        label: The description of the format, in one row.
         note: The note of the site about the format, if any.
         resolution: The width and the height of the video, like ``1920x1080``, if known.
         sample_rate_hz: The sample rate of the audio, in Hz, if known.
         size_bytes: The size of the file, in bytes, if known. It can be approximate.
+        summary: The first row of the description of the format, for the user: the resolution
+            and the frames per second of a video, or the bitrate and the sample rate of an audio.
         video_codec: The video codec, or an empty string if there is no video or it is unknown.
     """
 
     audio_codec: str
     bitrate_kbps: int | None
+    details: str
     ext: str
     fps: int | None
     has_audio: bool
@@ -122,6 +127,7 @@ class Format:
     resolution: str
     sample_rate_hz: int | None
     size_bytes: int | None
+    summary: str
     video_codec: str
 
 
@@ -312,27 +318,21 @@ def _format(info: dict[str, Any], kind: str) -> Format:
     video_codec = _codec(info, "vcodec")
     width = round(_number(info, "width"))
     resolution = f"{width}x{height}" if width and height else f"{height}p" if height else ""
+    bitrate_label = f"{bitrate} kbps" if bitrate else ""
     if kind == KIND_AUDIO:
-        parts = [
-            f"{bitrate} kbps" if bitrate else "",
-            f"{sample_rate / 1000:g} kHz" if sample_rate else "",
-            ext,
-            audio_codec,
-        ]
+        summary = [bitrate_label, f"{sample_rate / 1000:g} kHz" if sample_rate else ""]
+        details = [ext, audio_codec]
     else:
-        parts = [
-            resolution or "unknown resolution",
-            f"{fps} fps" if fps else "",
-            ext,
-            video_codec,
-            f"{bitrate} kbps" if bitrate else "",
-        ]
-    parts += [size_label(size), note]
+        summary = [resolution or "unknown resolution", f"{fps} fps" if fps else ""]
+        details = [ext, video_codec, bitrate_label]
+    details += [size_label(size), note]
+    parts = summary + details
     if kind == KIND_VIDEO and not has_audio:
         parts.append("video only, best audio added")
     return Format(
         audio_codec=audio_codec,
         bitrate_kbps=bitrate or None,
+        details=LABEL_SEPARATOR.join(part for part in details if part),
         ext=ext,
         fps=fps or None,
         has_audio=has_audio,
@@ -342,6 +342,7 @@ def _format(info: dict[str, Any], kind: str) -> Format:
         resolution=resolution,
         sample_rate_hz=sample_rate or None,
         size_bytes=size or None,
+        summary=LABEL_SEPARATOR.join(part for part in summary if part),
         video_codec=video_codec,
     )
 
