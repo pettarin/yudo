@@ -223,6 +223,7 @@ def test_login_dialog_asks_for_the_username_and_the_password():
 def test_request_form_asks_for_the_file_name_and_the_retention():
     rendered = str(pages.request_form())
     assert f'id:"{pages.FILE_NAME_INPUT_ID}"' in rendered
+    assert '"File Name"' in rendered
     assert "download_state.file_name" in rendered
     assert "download_state.set_file_name" in rendered
     assert f"maxLength:{ytdlp.FILE_NAME_MAX_LENGTH}" in rendered
@@ -232,7 +233,7 @@ def test_request_form_asks_for_the_file_name_and_the_retention():
     )
     assert "download_state.retain" in rendered
     assert "download_state.set_retain" in rendered
-    assert "deleted 1 hour after" in rendered
+    assert '"Keep the file forever"' in rendered
 
 
 def test_request_form_asks_for_the_url_to_download_or_to_analyze():

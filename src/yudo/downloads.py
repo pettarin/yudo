@@ -254,9 +254,12 @@ def create(
     return _insert(
         username,
         {
+            "codec": "",
             "file_name": ytdlp.validate_file_name(file_name),
+            "format": "",
             "format_id": ytdlp.validate_format_id(format_id),
             "kind": ytdlp.validate_kind(kind),
+            "quality": "",
             "retain": int(retain),
             "title": title,
             "url": ytdlp.validate_url(url),

@@ -658,7 +658,7 @@ def request_form() -> rx.Component:
                     width="100%",
                 ),
                 _field(
-                    "File name (optional)",
+                    "File Name",
                     FILE_NAME_INPUT_ID,
                     rx.input(
                         id=FILE_NAME_INPUT_ID,
@@ -670,7 +670,7 @@ def request_form() -> rx.Component:
                     ),
                 ),
                 rx.checkbox(
-                    "Retain the file (otherwise it is deleted 1 hour after the download)",
+                    "Keep the file forever",
                     checked=DownloadState.retain,
                     on_change=DownloadState.set_retain,
                 ),
